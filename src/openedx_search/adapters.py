@@ -2,26 +2,29 @@
 Engine adapter contract for openedx-search.
 
 This module is the executable form of ADR 0002's adapter contract. An adapter
-implements one engine; the library will resolve it from ``BackendConfig.engine``
-when the engine adapters land and delegate the operations below. The abstract
-class exists so an engine contribution has one place to see the full surface.
+implements one engine. The abstract class exists so an engine contribution has
+one place to see the full surface.
 """
 
 from __future__ import annotations
 
+import threading
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from dataclasses import replace as dataclass_replace
 from datetime import datetime, timedelta
 from typing import Any, TypeAlias
 
-from .config import BackendConfig
+from .config import BackendConfig, get_backend_config
 from .registry import UseCaseRegistration
 from .schema import FIELD_NAME_PATTERN, INDEX_NAME_PATTERN, IndexSchema
 
 __all__ = [
     "Adapter",
     "AdapterError",
+    "AdapterFactory",
+    "AdapterNotRegistered",
     "CredentialScope",
     "Document",
     "DocumentBatch",
@@ -33,10 +36,14 @@ __all__ = [
     "RebuildTarget",
     "ReconcileResult",
     "SearchCredential",
+    "SearchQuery",
     "SearchResult",
     "UnsupportedSchema",
     "WriteFailed",
     "WriteReceipt",
+    "clear_adapter_registry",
+    "get_adapter",
+    "register_adapter",
 ]
 
 Document: TypeAlias = Mapping[str, Any]
@@ -54,7 +61,17 @@ class UnsupportedSchema(AdapterError):
 
 
 class WriteFailed(AdapterError):
-    """The engine reported a failed write."""
+    """
+    The engine reported a failed write.
+
+    ``unit`` names the consumer batch that failed, when the write belongs to
+    one. It is part of the message as well as the attribute.
+    """
+
+    def __init__(self, message: str, *, unit: str | None = None) -> None:
+        """Store the unit and include it in the message."""
+        self.unit = unit
+        super().__init__(f"{message} (unit {unit!r})" if unit is not None else message)
 
 
 @dataclass(frozen=True)
@@ -113,6 +130,31 @@ class FilterGroup:
 FilterExpression: TypeAlias = tuple[FilterGroup, ...]
 
 
+def normalize_filter_expression(
+    filters: FilterExpression,
+    *,
+    raise_if_empty: bool = False,
+) -> tuple[FilterGroup, ...]:
+    """
+    Validate and freeze a sequence of ``FilterGroup`` values.
+
+    Raises ``ValueError`` for a string, a non-sequence or a non-group item, and
+    for an empty sequence when ``raise_if_empty`` is true.
+    """
+    if isinstance(filters, (str, bytes)):
+        raise ValueError("filters must be a sequence of FilterGroup, not a string")
+    try:
+        groups = tuple(filters)
+    except TypeError as exc:
+        raise ValueError("filters must be a sequence of FilterGroup") from exc
+    if not groups and raise_if_empty:
+        raise ValueError("filters must not be empty")
+    for group in groups:
+        if not isinstance(group, FilterGroup):
+            raise ValueError("filters must contain FilterGroup instances")
+    return groups
+
+
 @dataclass(frozen=True)
 class CredentialScope:
     """Tenant filters for a scoped frontend credential."""
@@ -121,21 +163,22 @@ class CredentialScope:
 
     def __post_init__(self) -> None:
         """Validate and freeze the filter groups."""
-        if isinstance(self.filters, (str, bytes)):
-            raise ValueError("filters must be a sequence of FilterGroup, not a string")
-        filters = tuple(self.filters)
-        for group in filters:
-            if not isinstance(group, FilterGroup):
-                raise ValueError("filters must contain FilterGroup instances")
-        object.__setattr__(self, "filters", filters)
+        object.__setattr__(self, "filters", normalize_filter_expression(self.filters))
 
 
 @dataclass(frozen=True)
 class WriteReceipt:
-    """Submission acknowledgment; completion is distinct from submission."""
+    """
+    Submission acknowledgment; completion is distinct from submission.
+
+    ``unit`` is set by ``rebuild`` on the receipts it queues, so a failure can
+    name the consumer batch even when the window holds several of them. An
+    adapter preserves it through ``check_write`` and ``check_writes``.
+    """
 
     task_id: int | None = None
     complete: bool = False
+    unit: str | None = None
 
 
 @dataclass(frozen=True)
@@ -164,7 +207,7 @@ class SearchCredential:
 @dataclass(frozen=True)
 class RebuildTarget:
     """
-    A rebuild target minted by the library for ``begin_rebuild``.
+    A target for one rebuild, passed to ``begin_rebuild``.
 
     ``generation`` is unique to one rebuild and is not the schema version, so a
     second rebuild at the same version never derives the live index's name. That
@@ -193,11 +236,50 @@ class RebuildTarget:
 
 @dataclass(frozen=True)
 class ReconcileResult:
-    """What ``reconcile`` changed for one index."""
+    """
+    What ``reconcile`` applied for one index.
+
+    ``changed`` is false when the adapter left the index alone.
+    """
 
     index: str
     version: int
     changed: bool = False
+
+
+@dataclass(frozen=True)
+class SearchQuery:
+    """
+    One search request: text, one page and exact filters.
+
+    ``text`` is the query string; an empty string matches every document.
+    ``filters`` is the same expression ``delete`` accepts, so groups are combined
+    with AND and the terms inside a group with OR. ``offset`` is the number of
+    documents to skip and ``limit`` the positive number to return. The adapter
+    rejects a page its engine cannot return in full, so an engine cap never
+    silently truncates a page.
+
+    A term with one value is an equality match, rendered as a one-element IN
+    list (``id IN [x]``). A term with several values is an IN list
+    (``id IN [x, y, z]``). Whether ``total`` is exact is an engine property,
+    reported in ``SearchResult.total_is_exact``. It is never assumed from a
+    successful request.
+    """
+
+    text: str = ""
+    filters: FilterExpression = ()
+    offset: int = 0
+    limit: int = 20
+
+    def __post_init__(self) -> None:
+        """Validate the query and freeze the filter groups."""
+        if not isinstance(self.text, str):
+            raise ValueError("text must be a string")
+        object.__setattr__(self, "filters", normalize_filter_expression(self.filters))
+        if isinstance(self.offset, bool) or not isinstance(self.offset, int) or self.offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        if isinstance(self.limit, bool) or not isinstance(self.limit, int) or self.limit < 1:
+            raise ValueError("limit must be a positive integer")
 
 
 @dataclass(frozen=True)
@@ -236,25 +318,24 @@ class Adapter(ABC):
 
     @abstractmethod
     def validate_schema(self) -> None:
-        """
-        Raise ``UnsupportedSchema`` when the adapter cannot represent ``self.schema``.
-
-        The Django system check calls this for each registration; registration
-        itself never resolves an adapter.
-        """
+        """Raise ``UnsupportedSchema`` when the adapter cannot represent ``self.schema``."""
 
     @abstractmethod
     def reconcile(self) -> ReconcileResult:
-        """Create the index if needed and apply drift-free settings from ``self.schema``."""
+        """
+        Create the index if needed and apply the differences it can fix in place.
+
+        It never reindexes documents, so a schema version change needs
+        ``rebuild``. ``changed`` is true only when it applied something.
+        """
 
     @abstractmethod
     def begin_rebuild(self, target: RebuildTarget) -> None:
         """
         Create and configure ``target`` from ``self.schema``.
 
-        The library mints ``target`` and holds the rebuild lease before this
-        call, so no other rebuild can create or clean a target for this use case
-        at the same time. The adapter removes leftovers with the same index and
+        The target is leased to one rebuild, so no other rebuild can create or
+        clean a target for this use case at the same time. The adapter removes leftovers with the same index and
         version prefix, except ``target`` and the live index: a leftover would
         keep documents deleted after the crash if reused, and the live index
         must never be removed. On Typesense the live index is the collection
@@ -288,10 +369,83 @@ class Adapter(ABC):
     def check_write(self, receipt: WriteReceipt) -> WriteReceipt:
         """Perform one status check; never sleep or retry."""
 
+    def check_writes(self, receipts: Sequence[WriteReceipt]) -> tuple[WriteReceipt, ...]:
+        """
+        Check each receipt once, preserving order and the receipt's unit.
+
+        The default polls one receipt at a time. An adapter whose engine has a
+        batch task endpoint overrides this to check the batch in one request.
+        A failed check raises ``WriteFailed`` with the receipt's unit.
+        """
+        updated = []
+        for receipt in receipts:
+            try:
+                checked = self.check_write(receipt)
+            except WriteFailed as exc:
+                if exc.unit is not None:
+                    raise
+                raise WriteFailed(str(exc), unit=receipt.unit) from exc
+            if checked.unit is None:
+                checked = dataclass_replace(checked, unit=receipt.unit)
+            updated.append(checked)
+        return tuple(updated)
+
     @abstractmethod
-    def search(self, query: Any) -> SearchResult:
-        """Run one search. The query model is specified separately."""
+    def search(self, query: SearchQuery) -> SearchResult:
+        """Run one search with the typed query model."""
 
     @abstractmethod
     def mint_credential(self, scope: CredentialScope, expires_in: timedelta) -> SearchCredential:
         """Mint a scoped, expiring credential and the endpoint to use it against."""
+
+
+AdapterFactory: TypeAlias = Callable[[UseCaseRegistration, BackendConfig], Adapter]
+
+_adapter_factories: dict[str, AdapterFactory] = {}
+_adapter_lock = threading.RLock()
+
+
+class AdapterNotRegistered(AdapterError):
+    """No adapter is registered for the backend's engine."""
+
+
+def register_adapter(engine: str, factory: AdapterFactory, *, replace: bool = False) -> None:
+    """
+    Register the adapter factory for an engine.
+
+    Raises ``ValueError`` when the engine already has a factory, unless
+    ``replace`` is true.
+    """
+    if not isinstance(engine, str) or not engine:
+        raise ValueError("engine must be a non-empty string")
+    if not callable(factory):
+        raise ValueError("factory must be callable")
+    with _adapter_lock:
+        if engine in _adapter_factories and not replace:
+            raise ValueError(f"an adapter is already registered for engine {engine!r}")
+        _adapter_factories[engine] = factory
+
+
+def get_adapter(
+    registration: UseCaseRegistration,
+    backend: BackendConfig | None = None,
+) -> Adapter:
+    """
+    Build the adapter for a registration and its resolved backend.
+
+    Raises ``AdapterNotRegistered`` when the backend's engine has no factory.
+    """
+    backend = backend or get_backend_config(registration.use_case)
+    factory = _adapter_factories.get(backend.engine)
+    if factory is None:
+        raise AdapterNotRegistered(
+            f"no adapter is registered for engine {backend.engine!r}; "
+            "register one with register_adapter()"
+        )
+    return factory(registration, backend)
+
+
+def clear_adapter_registry() -> None:
+    """Remove every adapter factory. Intended for tests and process shutdown."""
+    with _adapter_lock:
+        _adapter_factories.clear()
