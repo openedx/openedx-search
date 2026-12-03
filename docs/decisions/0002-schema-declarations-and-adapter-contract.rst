@@ -125,12 +125,14 @@ The engine is a deployment choice, configured once per deployment:
 Resolution is per use case: override, then deployment default, then an error.
 The library ships no default engine.
 
-``api_key`` is the key the adapter uses for writes. ``search_api_key`` is the
-parent key for minting scoped search credentials, and Typesense requires it:
-the parent of a scoped key must allow only ``documents:search``, so the write key
-cannot mint one. Meilisearch mints tenant tokens from ``api_key`` and can omit
-it. ``url`` is the connection URL the backend uses, while ``public_url`` is the
-one the browser uses and defaults to ``url``. They differ when the engine is
+``api_key`` is the key the adapter sends, for writes and for the reads behind
+``search``; on Meilisearch it needs the ``search`` action in addition to the
+``settings.get`` read. ``search_api_key`` is the parent key for minting scoped
+search credentials, and Typesense requires it: the parent of a scoped key must
+allow only ``documents:search``, so the write key cannot mint one. Meilisearch
+mints tenant tokens from ``api_key`` and can omit it. ``url`` is the connection
+URL the backend uses, while ``public_url`` is the one the browser uses and
+defaults to ``url``. They differ when the engine is
 reachable internally but exposed through a proxy or a TLS terminator.
 ``engine``, ``url`` and ``api_key`` are required, ``search_api_key`` and
 ``public_url`` are optional, and any other key is rejected. The entry is typed
@@ -155,6 +157,7 @@ Each adapter implements ``openedx_search.adapters.Adapter``:
     upsert(documents, target=None)                         -> WriteReceipt
     delete(primary_keys=None, *, filter=None, target=None) -> WriteReceipt
     check_write(receipt)                                   -> WriteReceipt
+    check_writes(receipts)                                 -> tuple[WriteReceipt, ...]
     search(query)                                          -> SearchResult
     mint_credential(scope, expires_in)                     -> SearchCredential
 
@@ -278,6 +281,13 @@ HTTP 200 even when a document is rejected. The adapter reads every result line
 and raises ``WriteFailed`` when any line reports ``"success": false``, so a 200
 alone never marks a batch complete.
 
+``check_writes(receipts)`` checks a batch of receipts and preserves their order
+and each receipt's ``unit``. The base implementation loops ``check_write``; an
+adapter whose engine has a batch task endpoint overrides it, as Meilisearch does
+with ``GET /tasks?uids=``. It is an adapter method used by the rebuild worker,
+not part of the consumer API. A failed or unknown task raises ``WriteFailed``
+with the receipt's unit.
+
 ``begin_rebuild(target)`` creates and configures the target from
 ``self.schema``; the library mints the ``RebuildTarget(index, version,
 generation)`` and holds the lease before the call. The generation is unique to
@@ -319,7 +329,7 @@ library adds only the behaviour below.
      - Library-owned behaviour
    * - ``search``
      - ``search``
-     - none
+     - validate filter fields, text and paging
    * - ``mint_credential``
      - ``mint_credential``
      - none
@@ -329,7 +339,8 @@ library adds only the behaviour below.
        during rebuild
    * - ``delete``
      - ``delete``
-     - normalize ``primary_keys``; exactly one form; dual-write
+     - normalize ``primary_keys``; exactly one form; validate filter fields;
+       dual-write
    * - ``check_write``
      - ``check_write``
      - none; the worker owns backoff
@@ -337,20 +348,38 @@ library adds only the behaviour below.
      - ``begin_rebuild``, ``commit_rebuild`` / ``abort_rebuild``
      - stream source; dual-write; accepted race
 
+The operator API also exposes ``indexes()`` and ``reconcile(use_case)``. They
+are for maintenance and deployment, not the frontend query path. ``indexes()``
+returns one ``IndexStatus`` per registration with the logical index, schema
+version, backend and active rebuild target. ``reconcile(use_case)`` creates
+missing indexes, applies the declared settings and returns the adapter's
+``ReconcileResult``; its ``changed`` flag reports whether anything drifted. A
+consumer can wrap both in its own management command or task.
+
 ``search`` is for maintenance and conformance, not the frontend search path:
 the browser queries the engine directly with a scoped credential, per ADR 0001
 Decision 7. Query terms are per request, not part of the schema.
+
+One request is a ``SearchQuery``: its ``text`` (an empty string matches every
+document), its ``filters`` (the same ``FilterExpression`` ``delete`` accepts)
+and one page. ``offset`` is non-negative and ``limit`` is positive, 20 by
+default. ``SearchQuery`` checks all of this before the adapter sees it. An
+adapter rejects a page its engine cannot return in full. Whether ``total`` in
+``SearchResult`` is exact is an engine property, reported in
+``SearchResult.total_is_exact`` and never assumed.
 
 Filters are exact matches. ``FilterExpression`` is a sequence of
 ``FilterGroup`` values combined with AND, and each group holds ``FilterTerm``
 values combined with OR. Studio's tenant filter is one group with ``org IN
 [...]`` and ``access_id IN [...]``: the fields are alternatives, not
 requirements. Adapters render the expression in their own syntax, and raw engine
-filters never cross the API. Values are strings, integers, floats, booleans or a
-timezone-aware ``datetime``. A datetime is rendered as POSIX seconds, the same
-type documents accept. ``None`` is not a value: documents carry no nulls, and
-"field is absent"
-is a separate operator with its own engine syntax. The model covers exact
+filters never cross the API. ``search`` and ``delete`` check every term's field
+against the registration's schema before the adapter sees it: the field must be
+declared and filterable, and ``id`` is always allowed. Values are strings,
+integers, floats, booleans or a timezone-aware ``datetime``. A datetime is
+rendered as POSIX seconds, the same type documents accept. ``None`` is not a
+value: documents carry no nulls, and "field is absent" is a separate operator
+with its own engine syntax. The model covers exact
 matches combined with AND and
 OR. Negation, ranges and field-to-field comparisons are out of scope until a
 consumer needs one; adding it extends ``FilterTerm`` rather than the expression
@@ -405,10 +434,18 @@ keeps the lease across a cache restart, but it is not a checkpoint: a crashed
 rebuild is discarded and restarts from the beginning, and the lease TTL bounds
 how long it blocks the next rebuild.
 
-The source is a callable returning an iterator of batches, invoked in the rebuild
-worker, so a consumer can page through its database without materializing the
-corpus. Each batch goes to the target and is confirmed with ``check_write``
-before the next is requested. While a same-version target is recorded, ``upsert``
+The source is a callable returning an iterator of ``SourceBatch(unit,
+documents)`` values, invoked in the rebuild worker, so a consumer can page
+through its database without materializing the corpus. ``unit`` is the
+consumer's identifier for the batch, such as a course id. The library copies it
+onto each queued ``WriteReceipt`` and into a ``WriteFailed``, so a failure names
+the unit even when the window holds several. The unit is a label, not a
+checkpoint: a crashed rebuild is still discarded. The rebuild keeps up to
+``OPENEDX_SEARCH_REBUILD_WINDOW`` unconfirmed batches, defaulting to 20. When the
+window is full it checks the pending batches with ``check_writes`` and waits for
+the oldest to finish, and it drains the window before the swap; the next batch
+does not wait for the previous one. This is the bounded window measured in
+openedx-platform's ADR 0003. While a same-version target is recorded, ``upsert``
 and ``delete`` submit to both the live index and the target.
 ``commit_rebuild`` swaps the target in and deletes the old target; any failure
 aborts it.
