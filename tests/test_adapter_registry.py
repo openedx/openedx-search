@@ -13,7 +13,7 @@ FAKE_BACKENDS = {
 
 
 def test_get_adapter_builds_the_backend_adapter():
-    """Resolution reads the deployment backend and instantiates its factory."""
+    """get_adapter() normally uses the default backend and instantiates its adapter."""
     register_adapter("fake", FakeAdapter)
     with override_settings(
         OPENEDX_SEARCH_BACKENDS=FAKE_BACKENDS,

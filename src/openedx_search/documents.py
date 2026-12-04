@@ -68,7 +68,10 @@ def _validate_object(
     parent_name = prefix[:-1] if prefix else None
     parent = schema_fields_by_name.get(parent_name) if parent_name else None
     free_form = bool(parent and parent.additional_properties)
-    inside_array = bool(parent and parent.type is FieldType.OBJECT and parent.array)
+    # The schema forces every child of an object array to declare ``array=True``
+    # because Typesense needs an array type there. A document still holds one
+    # value per parent element, so such a child is validated as a single value.
+    parent_is_object_array = bool(parent and parent.type is FieldType.OBJECT and parent.array)
 
     for key, value in obj.items():
         if not isinstance(key, str):
@@ -83,9 +86,14 @@ def _validate_object(
                     raise DocumentError(f"free-form field {full_name!r} must be a string")
                 continue
             raise DocumentError(f"unknown field {full_name!r}")
-        _validate_field(schema_fields_by_name, field, value, inside_array=inside_array)
+        _validate_field(
+            schema_fields_by_name,
+            field,
+            value,
+            inside_object_array=parent_is_object_array,
+        )
 
-    _validate_required(schema_fields_by_name, obj, prefix=prefix, parent_name=parent_name)
+    _validate_required(schema_fields_by_name, obj, prefix=prefix)
     if prefix == "":
         try:
             validate_document_id(obj.get("id"))
@@ -98,9 +106,9 @@ def _validate_required(
     obj: Mapping[str, Any],
     *,
     prefix: str,
-    parent_name: str | None,
 ) -> None:
     """Require the fields declared required at this object level."""
+    parent_name = prefix[:-1] if prefix else None
     for name, field in schema_fields_by_name.items():
         if not field.required:
             continue
@@ -116,15 +124,28 @@ def _validate_field(
     field: Field,
     value: Any,
     *,
-    inside_array: bool,
+    inside_object_array: bool,
 ) -> None:
-    """Validate one field value; array-ness is implied inside an object array."""
+    """
+    Validate one field value.
+
+    ``inside_object_array`` is true when the field's parent is an object array.
+    The schema forces every child of an object array to declare ``array=True``
+    because Typesense needs an array type there, but the document stores one
+    value per parent element. Such a child is validated as a single value, not
+    as a list.
+    """
     if value is None:
         raise DocumentError(f"field {field.name!r} cannot be null")
     if field.type is FieldType.OBJECT:
-        _validate_object_value(schema_fields_by_name, field, value, inside_array=inside_array)
+        _validate_object_value(
+            schema_fields_by_name,
+            field,
+            value,
+            inside_object_array=inside_object_array,
+        )
         return
-    if field.array and not inside_array:
+    if field.array and not inside_object_array:
         for element in _as_array(field, value):
             _validate_scalar(field, element)
         return
@@ -136,10 +157,13 @@ def _validate_object_value(
     field: Field,
     value: Any,
     *,
-    inside_array: bool,
+    inside_object_array: bool,
 ) -> None:
     """Validate an object, an object array, or one object per parent element."""
-    if inside_array and isinstance(value, Mapping):
+    # A child of an object array declares ``array=True`` for Typesense, but the
+    # document can hold one object per parent element. Accept that shape as well
+    # as the explicit list.
+    if inside_object_array and isinstance(value, Mapping):
         _validate_object(schema_fields_by_name, value, prefix=f"{field.name}.")
         return
     if field.array:
