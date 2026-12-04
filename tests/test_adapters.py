@@ -1,6 +1,7 @@
 """Tests for the adapter contract types."""
 
 from datetime import UTC, datetime
+
 import pytest
 
 from openedx_search.adapters import (

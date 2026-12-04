@@ -1,6 +1,6 @@
 """Tests for document validation against a schema."""
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -47,7 +47,7 @@ def _document(**overrides: Any) -> dict[str, Any]:
         "count": 2,
         "rating": 4.5,
         "active": True,
-        "created": datetime(2023, 4, 5, 6, 7, 8, tzinfo=timezone.utc),
+        "created": datetime(2023, 4, 5, 6, 7, 8, tzinfo=UTC),
         "tags": ["a", "b"],
         "details": {"name": "details"},
         "breadcrumbs": [{"label": "one"}, {"label": "two"}],
