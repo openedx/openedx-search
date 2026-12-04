@@ -14,7 +14,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, TypeAlias
+from typing import Any
 
 from .config import BackendConfig, get_backend_config
 from .registry import UseCaseRegistration
@@ -45,9 +45,6 @@ __all__ = [
     "register_adapter",
 ]
 
-Document: TypeAlias = Mapping[str, Any]
-DocumentBatch: TypeAlias = Sequence[Document]
-PrimaryKey: TypeAlias = str
 type Document = Mapping[str, Any]
 type DocumentBatch = Sequence[Document]
 type PrimaryKey = str
@@ -75,16 +72,18 @@ class FilterTerm:
 
     def __post_init__(self) -> None:
         """Validate the field path and the filter values."""
-        if not isinstance(self.field, str) or not FIELD_NAME_PATTERN.match(self.field):
+        if not isinstance(self.field, str):
+            raise TypeError("filter field must be a string")
+        if not FIELD_NAME_PATTERN.match(self.field):
             raise ValueError(f"invalid filter field {self.field!r}")
         if isinstance(self.values, (str, bytes)):
-            raise ValueError("filter values must be a sequence, not a string")
+            raise TypeError("filter values must be a sequence, not a string")
         if isinstance(self.values, Mapping):
-            raise ValueError("filter values must be a sequence, not a mapping")
+            raise TypeError("filter values must be a sequence, not a mapping")
         try:
             values = tuple(self.values)
         except TypeError as exc:
-            raise ValueError("filter values must be a sequence") from exc
+            raise TypeError("filter values must be a sequence") from exc
         if not values:
             raise ValueError("a filter term needs at least one value")
 
@@ -96,7 +95,7 @@ class FilterTerm:
                 if not value:
                     raise ValueError("filter values must not be empty")
             elif not isinstance(value, (bool, int, float)):
-                raise ValueError(f"invalid filter value {value!r}")
+                raise TypeError(f"invalid filter value {value!r}")
         object.__setattr__(self, "values", values)
 
 
@@ -109,13 +108,16 @@ class FilterGroup:
     def __post_init__(self) -> None:
         """Validate and freeze the group."""
         if isinstance(self.terms, (str, bytes)):
-            raise ValueError("filter group terms must be a sequence, not a string")
-        terms = tuple(self.terms)
+            raise TypeError("filter group terms must be a sequence, not a string")
+        try:
+            terms = tuple(self.terms)
+        except TypeError as exc:
+            raise TypeError("filter group terms must be a sequence") from exc
         if not terms:
             raise ValueError("a filter group needs at least one term")
         for term in terms:
             if not isinstance(term, FilterTerm):
-                raise ValueError("filter group terms must be FilterTerm instances")
+                raise TypeError("filter group terms must be FilterTerm instances")
         object.__setattr__(self, "terms", terms)
 
 
@@ -130,20 +132,20 @@ def normalize_filter_expression(
     """
     Validate and freeze a sequence of ``FilterGroup`` values.
 
-    Raises ``ValueError`` for a string, a non-sequence or a non-group item, and
-    for an empty sequence when ``raise_if_empty`` is true.
+    Raises ``TypeError`` for a string, a non-sequence or a non-group item, and
+    ``ValueError`` for an empty sequence when ``raise_if_empty`` is true.
     """
     if isinstance(filters, (str, bytes)):
-        raise ValueError("filters must be a sequence of FilterGroup, not a string")
+        raise TypeError("filters must be a sequence of FilterGroup, not a string")
     try:
         groups = tuple(filters)
     except TypeError as exc:
-        raise ValueError("filters must be a sequence of FilterGroup") from exc
+        raise TypeError("filters must be a sequence of FilterGroup") from exc
     if not groups and raise_if_empty:
         raise ValueError("filters must not be empty")
     for group in groups:
         if not isinstance(group, FilterGroup):
-            raise ValueError("filters must contain FilterGroup instances")
+            raise TypeError("filters must contain FilterGroup instances")
     return groups
 
 
@@ -185,7 +187,9 @@ class SearchCredential:
         """Require all three fields."""
         for name in ("url", "index_name", "api_key"):
             value = getattr(self, name)
-            if not isinstance(value, str) or not value:
+            if not isinstance(value, str):
+                raise TypeError(f"{name} must be a string")
+            if not value:
                 raise ValueError(f"{name} must be a non-empty string")
 
 
@@ -206,11 +210,17 @@ class RebuildTarget:
 
     def __post_init__(self) -> None:
         """Validate the parts the engines require in a collection or index name."""
-        if not isinstance(self.index, str) or not INDEX_NAME_PATTERN.match(self.index):
+        if not isinstance(self.index, str):
+            raise TypeError("rebuild index must be a string")
+        if not INDEX_NAME_PATTERN.match(self.index):
             raise ValueError(f"invalid rebuild index {self.index!r}")
-        if not isinstance(self.version, int) or isinstance(self.version, bool) or self.version < 1:
-            raise ValueError("rebuild version must be an integer >= 1")
-        if not isinstance(self.generation, str) or not INDEX_NAME_PATTERN.match(self.generation):
+        if isinstance(self.version, bool) or not isinstance(self.version, int):
+            raise TypeError("rebuild version must be an integer")
+        if self.version < 1:
+            raise ValueError("rebuild version must be >= 1")
+        if not isinstance(self.generation, str):
+            raise TypeError("rebuild generation must be a string")
+        if not INDEX_NAME_PATTERN.match(self.generation):
             raise ValueError(f"invalid rebuild generation {self.generation!r}")
 
     @property
@@ -339,13 +349,16 @@ def register_adapter(engine: str, factory: AdapterFactory, *, replace: bool = Fa
     """
     Register the adapter factory for an engine.
 
-    Raises ``ValueError`` when the engine already has a factory, unless
+    Raises ``TypeError`` for a non-string engine or a non-callable factory, and
+    ``ValueError`` when the engine is empty or already has a factory, unless
     ``replace`` is true.
     """
-    if not isinstance(engine, str) or not engine:
+    if not isinstance(engine, str):
+        raise TypeError("engine must be a string")
+    if not engine:
         raise ValueError("engine must be a non-empty string")
     if not callable(factory):
-        raise ValueError("factory must be callable")
+        raise TypeError("factory must be callable")
     with _adapter_lock:
         if engine in _adapter_factories and not replace:
             raise ValueError(f"an adapter is already registered for engine {engine!r}")

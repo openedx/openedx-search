@@ -74,7 +74,7 @@ def upsert(use_case: str, documents: DocumentBatch) -> WriteReceipt:
     """
     registration = get_registration(use_case)
     if isinstance(documents, (str, bytes)) or not isinstance(documents, Sequence):
-        raise ValueError("documents must be a sequence of mappings")
+        raise TypeError("documents must be a sequence of mappings")
     if not documents:
         raise ValueError("documents must not be empty")
     validate_documents(registration.schema, documents)
@@ -90,7 +90,7 @@ def _normalize_primary_keys(
     if isinstance(primary_keys, str):
         return (validate_document_id(primary_keys),)
     if isinstance(primary_keys, (bytes, bytearray)) or not isinstance(primary_keys, Sequence):
-        raise ValueError("primary_keys must be a string or a sequence of strings")
+        raise TypeError("primary_keys must be a string or a sequence of strings")
     keys = tuple(primary_keys)
     if not keys:
         raise ValueError("primary_keys must not be empty")
@@ -137,7 +137,7 @@ def check_write(use_case: str, receipt: WriteReceipt) -> WriteReceipt:
     receipt is complete and raises when the engine reports a failed write.
     """
     if not isinstance(receipt, WriteReceipt):
-        raise ValueError("receipt must be a WriteReceipt")
+        raise TypeError("receipt must be a WriteReceipt")
     registration = get_registration(use_case)
     return get_adapter(registration).check_write(receipt)
 

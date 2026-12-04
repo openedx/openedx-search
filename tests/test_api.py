@@ -61,7 +61,7 @@ def test_upsert_rejects_invalid_documents(fake_adapter):
 @pytest.mark.usefixtures("fake_adapter")
 def test_upsert_requires_a_batch():
     """A string is not a batch, and an empty batch is rejected."""
-    with pytest.raises(ValueError, match="sequence"):
+    with pytest.raises(TypeError, match="sequence"):
         upsert("simple", "not a batch")
     with pytest.raises(ValueError, match="not be empty"):
         upsert("simple", [])
@@ -90,20 +90,20 @@ def test_delete_by_primary_keys(fake_adapter, primary_keys, expected):
 
 
 @pytest.mark.parametrize(
-    ("primary_keys", "message"),
+    ("primary_keys", "error", "message"),
     [
-        ([], "must not be empty"),
-        ("a:b", "invalid document id"),
-        (["valid-id", "a:b"], "invalid document id"),
-        ({"doc-1": "x"}, "string or a sequence"),
-        (1, "string or a sequence"),
-        (b"doc-1", "string or a sequence"),
-        ("a" * 469, "maximum is 468"),
+        ([], ValueError, "must not be empty"),
+        ("a:b", ValueError, "invalid document id"),
+        (["valid-id", "a:b"], ValueError, "invalid document id"),
+        ({"doc-1": "x"}, TypeError, "string or a sequence"),
+        (1, TypeError, "string or a sequence"),
+        (b"doc-1", TypeError, "string or a sequence"),
+        ("a" * 469, ValueError, "maximum is 468"),
     ],
 )
-def test_delete_rejects_invalid_primary_keys(fake_adapter, primary_keys, message):
+def test_delete_rejects_invalid_primary_keys(fake_adapter, primary_keys, error, message):
     """Nothing reaches the adapter when a key is invalid."""
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(error, match=message):
         delete("simple", primary_keys)
 
     assert fake_adapter.calls == []
@@ -134,7 +134,7 @@ def test_delete_requires_exactly_one_form():
 @pytest.mark.usefixtures("fake_adapter")
 def test_delete_rejects_a_string_filter():
     """A raw engine filter is not accepted."""
-    with pytest.raises(ValueError, match="not a string"):
+    with pytest.raises(TypeError, match="not a string"):
         delete("simple", filter="title = Hello")
 
 
@@ -158,7 +158,7 @@ def test_check_write_delegates(fake_adapter):
 @pytest.mark.usefixtures("fake_adapter")
 def test_check_write_rejects_a_non_receipt():
     """The function only accepts a receipt from a write."""
-    with pytest.raises(ValueError, match="WriteReceipt"):
+    with pytest.raises(TypeError, match="WriteReceipt"):
         check_write("simple", "receipt")
 
 

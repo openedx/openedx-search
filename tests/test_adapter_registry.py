@@ -71,8 +71,10 @@ def test_invalid_registration_inputs_raise():
     """The engine and the factory are validated."""
     with pytest.raises(ValueError, match="non-empty"):
         register_adapter("", FakeAdapter)
-    with pytest.raises(ValueError, match="callable"):
-        register_adapter("fake", "not callable")
+    with pytest.raises(TypeError, match="engine"):
+        register_adapter(1, FakeAdapter)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="callable"):
+        register_adapter("fake", "not callable")  # type: ignore[arg-type]
 
 
 def test_clear_adapter_registry():

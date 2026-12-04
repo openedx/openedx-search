@@ -70,6 +70,12 @@ def test_filter_groups_are_anded():
     assert len(CredentialScope(filters=expression).filters) == 2
 
 
+def test_filter_group_rejects_a_non_sequence():
+    """A scalar is not a sequence of terms."""
+    with pytest.raises(TypeError, match="must be a sequence"):
+        FilterGroup(1)  # type: ignore[arg-type]
+
+
 def test_filter_group_needs_a_term():
     """An empty group would render as an empty OR."""
     with pytest.raises(ValueError, match="at least one term"):
@@ -78,31 +84,31 @@ def test_filter_group_needs_a_term():
 
 def test_filter_group_rejects_bare_terms():
     """A group holds FilterTerm values, not tuples or strings."""
-    with pytest.raises(ValueError, match="FilterTerm"):
+    with pytest.raises(TypeError, match="FilterTerm"):
         FilterGroup(("org",))  # type: ignore[arg-type]
 
 
 def test_filter_group_rejects_a_bare_string():
     """A string would be split into characters, one per term."""
-    with pytest.raises(ValueError, match="not a string"):
+    with pytest.raises(TypeError, match="not a string"):
         FilterGroup("org")  # type: ignore[arg-type]
 
 
 def test_credential_scope_rejects_a_bare_string():
     """A string would become one filter group per character."""
-    with pytest.raises(ValueError, match="not a string"):
+    with pytest.raises(TypeError, match="not a string"):
         CredentialScope(filters="org")  # type: ignore[arg-type]
 
 
 def test_credential_scope_requires_filter_groups():
     """The scope holds FilterGroup values, not terms or strings."""
-    with pytest.raises(ValueError, match="FilterGroup"):
+    with pytest.raises(TypeError, match="FilterGroup"):
         CredentialScope(filters=("org",))  # type: ignore[arg-type]
 
 
 def test_normalize_filter_expression_rejects_a_non_sequence():
     """An integer is not a sequence of groups."""
-    with pytest.raises(ValueError, match="sequence of FilterGroup"):
+    with pytest.raises(TypeError, match="sequence of FilterGroup"):
         normalize_filter_expression(1)  # type: ignore[arg-type]
 
 
@@ -116,18 +122,21 @@ def test_rebuild_target_name_includes_a_generation():
 
 
 @pytest.mark.parametrize(
-    ("index", "version", "generation"),
+    ("index", "version", "generation", "error"),
     [
-        ("studio content", 2, "20261104"),
-        ("studio_content", 0, "20261104"),
-        ("studio_content", True, "20261104"),
-        ("studio_content", 2, ""),
-        ("studio_content", 2, "2026-11-04T10:00"),
+        ("studio content", 2, "20261104", ValueError),
+        ("studio_content", 0, "20261104", ValueError),
+        ("studio_content", True, "20261104", TypeError),
+        ("studio_content", 2, "", ValueError),
+        ("studio_content", 2, "2026-11-04T10:00", ValueError),
+        (1, 2, "20261104", TypeError),
+        ("studio_content", "2", "20261104", TypeError),
+        ("studio_content", 2, 20261104, TypeError),
     ],
 )
-def test_rebuild_target_rejects_invalid_parts(index, version, generation):
+def test_rebuild_target_rejects_invalid_parts(index, version, generation, error):
     """A bad part would render an index name the engine rejects."""
-    with pytest.raises(ValueError):
+    with pytest.raises(error):
         RebuildTarget(index=index, version=version, generation=generation)
 
 
@@ -150,22 +159,37 @@ def test_search_credential_requires_every_field():
         SearchCredential(url="https://search.example.com", index_name="", api_key="scoped-key")
 
 
+@pytest.mark.parametrize("field", ["url", "index_name", "api_key"])
+def test_search_credential_requires_strings(field):
+    """A non-string field is a type error."""
+    values = {"url": "https://search.example.com", "index_name": "index", "api_key": "key"}
+    values[field] = 1
+    with pytest.raises(TypeError, match=field):
+        SearchCredential(**values)
+
+
 def test_filter_term_rejects_a_bare_string():
     """A string would be split into characters, silently changing the filter."""
-    with pytest.raises(ValueError, match="not a string"):
+    with pytest.raises(TypeError, match="not a string"):
         FilterTerm("org", "openedx")
 
 
 def test_filter_term_rejects_bytes():
     """Bytes would be split into integers, silently changing the filter."""
-    with pytest.raises(ValueError, match="not a string"):
+    with pytest.raises(TypeError, match="not a string"):
         FilterTerm("org", b"openedx")
 
 
 def test_filter_term_rejects_a_mapping():
     """A mapping would be split into its keys."""
-    with pytest.raises(ValueError, match="not a mapping"):
+    with pytest.raises(TypeError, match="not a mapping"):
         FilterTerm("org", {"openedx": 1})
+
+
+def test_filter_term_rejects_a_non_string_field():
+    """The field must be a string before the pattern check."""
+    with pytest.raises(TypeError, match="field must be a string"):
+        FilterTerm(1, ("openedx",))  # type: ignore[arg-type]
 
 
 def test_filter_term_rejects_an_invalid_field():
@@ -188,7 +212,7 @@ def test_filter_term_rejects_an_empty_string_value():
 
 def test_filter_term_rejects_a_non_sequence():
     """A scalar is not a list of values."""
-    with pytest.raises(ValueError, match="must be a sequence"):
+    with pytest.raises(TypeError, match="must be a sequence"):
         FilterTerm("org", 1)
 
 
@@ -218,5 +242,5 @@ def test_filter_term_rejects_a_naive_datetime():
 
 def test_filter_term_rejects_none():
     """Documents carry no nulls, so a null filter value has no meaning."""
-    with pytest.raises(ValueError, match="invalid filter value"):
+    with pytest.raises(TypeError, match="invalid filter value"):
         FilterTerm("last_published", (None,))
