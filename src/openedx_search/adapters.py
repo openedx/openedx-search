@@ -48,7 +48,10 @@ __all__ = [
 Document: TypeAlias = Mapping[str, Any]
 DocumentBatch: TypeAlias = Sequence[Document]
 PrimaryKey: TypeAlias = str
-FilterValue: TypeAlias = str | int | float | bool | datetime
+type Document = Mapping[str, Any]
+type DocumentBatch = Sequence[Document]
+type PrimaryKey = str
+type FilterValue = str | int | float | bool | datetime
 
 
 class AdapterError(RuntimeError):
@@ -116,7 +119,7 @@ class FilterGroup:
         object.__setattr__(self, "terms", terms)
 
 
-FilterExpression: TypeAlias = tuple[FilterGroup, ...]
+type FilterExpression = tuple[FilterGroup, ...]
 
 
 def normalize_filter_expression(
@@ -322,7 +325,7 @@ class Adapter(ABC):
         """Mint a scoped, expiring credential and the endpoint to use it against."""
 
 
-AdapterFactory: TypeAlias = Callable[[UseCaseRegistration, BackendConfig], Adapter]
+type AdapterFactory = Callable[[UseCaseRegistration, BackendConfig], Adapter]
 
 _adapter_factories: dict[str, AdapterFactory] = {}
 _adapter_lock = threading.RLock()

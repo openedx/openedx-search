@@ -47,7 +47,11 @@ def validate_document(schema: IndexSchema, document: Mapping[str, Any]) -> None:
 
 
 def _label(document: Mapping[str, Any]) -> str:
-    """Name the document in an error, when it has an id."""
+    """
+    Get a human readable label for a document, including its ID string if available
+    
+    e.g. ``document 'doc-1'`` or ``document`` (if no ID available)
+    """
     doc_id = document.get("id")
     if isinstance(doc_id, str) and doc_id:
         return f"document {doc_id!r}"

@@ -190,7 +190,7 @@ def test_object_field_must_be_a_mapping():
 
 
 def test_naive_datetime_is_rejected():
-    """A naive datetime depends on the local timezone."""
+    """The validator rejects naive datetimes (which depend on the local timezone)."""
     with pytest.raises(DocumentError, match="timezone-aware"):
         validate_document(SCHEMA, _document(created=datetime(2023, 4, 5, 6, 7, 8)))
 
