@@ -39,9 +39,9 @@ def validate_document(schema: IndexSchema, document: Mapping[str, Any]) -> None:
     """Validate one document against ``schema``."""
     if not isinstance(document, Mapping):
         raise DocumentError("a document must be a mapping")
-    by_name = {field.name: field for field in schema.fields}
+    schema_fields_by_name = {field.name: field for field in schema.fields}
     try:
-        _validate_object(by_name, document, prefix="")
+        _validate_object(schema_fields_by_name, document, prefix="")
     except DocumentError as exc:
         raise DocumentError(f"{_label(document)}: {exc}") from exc
 
@@ -59,14 +59,14 @@ def _label(document: Mapping[str, Any]) -> str:
 
 
 def _validate_object(
-    by_name: dict[str, Field],
+    schema_fields_by_name: dict[str, Field],
     obj: Mapping[str, Any],
     *,
     prefix: str,
 ) -> None:
     """Validate one object level, including required children and free-form keys."""
     parent_name = prefix[:-1] if prefix else None
-    parent = by_name.get(parent_name) if parent_name else None
+    parent = schema_fields_by_name.get(parent_name) if parent_name else None
     free_form = bool(parent and parent.additional_properties)
     inside_array = bool(parent and parent.type is FieldType.OBJECT and parent.array)
 
@@ -76,16 +76,16 @@ def _validate_object(
         full_name = f"{prefix}{key}"
         if "." in key and not free_form:
             raise DocumentError(f"unknown field {full_name!r}")
-        field = by_name.get(full_name)
+        field = schema_fields_by_name.get(full_name)
         if field is None:
             if free_form:
                 if not isinstance(value, str):
                     raise DocumentError(f"free-form field {full_name!r} must be a string")
                 continue
             raise DocumentError(f"unknown field {full_name!r}")
-        _validate_field(by_name, field, value, inside_array=inside_array)
+        _validate_field(schema_fields_by_name, field, value, inside_array=inside_array)
 
-    _validate_required(by_name, obj, prefix=prefix, parent_name=parent_name)
+    _validate_required(schema_fields_by_name, obj, prefix=prefix, parent_name=parent_name)
     if prefix == "":
         try:
             validate_document_id(obj.get("id"))
@@ -94,14 +94,14 @@ def _validate_object(
 
 
 def _validate_required(
-    by_name: dict[str, Field],
+    schema_fields_by_name: dict[str, Field],
     obj: Mapping[str, Any],
     *,
     prefix: str,
     parent_name: str | None,
 ) -> None:
     """Require the fields declared required at this object level."""
-    for name, field in by_name.items():
+    for name, field in schema_fields_by_name.items():
         if not field.required:
             continue
         field_parent = name.rsplit(".", 1)[0] if "." in name else None
@@ -112,7 +112,7 @@ def _validate_required(
 
 
 def _validate_field(
-    by_name: dict[str, Field],
+    schema_fields_by_name: dict[str, Field],
     field: Field,
     value: Any,
     *,
@@ -122,7 +122,7 @@ def _validate_field(
     if value is None:
         raise DocumentError(f"field {field.name!r} cannot be null")
     if field.type is FieldType.OBJECT:
-        _validate_object_value(by_name, field, value, inside_array=inside_array)
+        _validate_object_value(schema_fields_by_name, field, value, inside_array=inside_array)
         return
     if field.array and not inside_array:
         for element in _as_array(field, value):
@@ -132,7 +132,7 @@ def _validate_field(
 
 
 def _validate_object_value(
-    by_name: dict[str, Field],
+    schema_fields_by_name: dict[str, Field],
     field: Field,
     value: Any,
     *,
@@ -140,17 +140,17 @@ def _validate_object_value(
 ) -> None:
     """Validate an object, an object array, or one object per parent element."""
     if inside_array and isinstance(value, Mapping):
-        _validate_object(by_name, value, prefix=f"{field.name}.")
+        _validate_object(schema_fields_by_name, value, prefix=f"{field.name}.")
         return
     if field.array:
         for element in _as_array(field, value):
             if not isinstance(element, Mapping):
                 raise DocumentError(f"field {field.name!r} must contain objects")
-            _validate_object(by_name, element, prefix=f"{field.name}.")
+            _validate_object(schema_fields_by_name, element, prefix=f"{field.name}.")
         return
     if not isinstance(value, Mapping):
         raise DocumentError(f"field {field.name!r} must be an object")
-    _validate_object(by_name, value, prefix=f"{field.name}.")
+    _validate_object(schema_fields_by_name, value, prefix=f"{field.name}.")
 
 
 def _as_array(field: Field, value: Any) -> Sequence[Any]:
