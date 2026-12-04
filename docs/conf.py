@@ -517,15 +517,13 @@ def on_init(app):  # pylint: disable=unused-argument
     # Use the sphinx-apidoc installed alongside the running Python, which may
     # not be on PATH (e.g. under `uv run` or Read the Docs).
     apidoc_path = os.path.join(os.path.dirname(sys.executable), "sphinx-apidoc")
-    check_call(
-        [
-            apidoc_path,
-            "-o",
-            docs_path,
-            os.path.join(root_path, "src/openedx_search"),
-            os.path.join(root_path, "src/openedx_search/migrations"),
-        ]
-    )
+    check_call([
+        apidoc_path,
+        "-o",
+        docs_path,
+        os.path.join(root_path, "src/openedx_search"),
+        os.path.join(root_path, "src/openedx_search/migrations"),
+    ])
 
 
 def setup(app):

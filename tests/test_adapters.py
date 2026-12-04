@@ -96,12 +96,10 @@ def test_credential_scope_freezes_filters():
 def test_tenant_filter_is_one_or_group():
     """Studio's filter is org OR access_id, not two ANDed terms."""
     expression = (
-        FilterGroup(
-            (
-                FilterTerm("org", ("openedx",)),
-                FilterTerm("access_id", ("1",)),
-            )
-        ),
+        FilterGroup((
+            FilterTerm("org", ("openedx",)),
+            FilterTerm("access_id", ("1",)),
+        )),
     )
     scope = CredentialScope(filters=expression)
 
