@@ -12,7 +12,7 @@ FAKE_BACKENDS = {
 }
 
 
-def test_get_adapter_builds_the_backend_adapter():
+def test_get_adapter_builds_the_backend_adapter() -> None:
     """get_adapter() normally uses the default backend and instantiates its adapter."""
     register_adapter("fake", FakeAdapter)
     with override_settings(
@@ -26,7 +26,7 @@ def test_get_adapter_builds_the_backend_adapter():
     assert adapter.index == "simple_index"
 
 
-def test_get_adapter_uses_the_use_case_override():
+def test_get_adapter_uses_the_use_case_override() -> None:
     """A per-use-case backend wins over the default."""
     register_adapter("fake", FakeAdapter)
     with override_settings(
@@ -42,7 +42,7 @@ def test_get_adapter_uses_the_use_case_override():
     assert adapter.backend.name == "fake"
 
 
-def test_unregistered_engine_raises():
+def test_unregistered_engine_raises() -> None:
     """A configured engine without a factory fails loudly."""
     register_adapter("other", FakeAdapter)
     with override_settings(
@@ -53,21 +53,21 @@ def test_unregistered_engine_raises():
             get_adapter(SIMPLE_REGISTRATION)
 
 
-def test_duplicate_registration_raises():
+def test_duplicate_registration_raises() -> None:
     """An engine has one adapter unless replacement is explicit."""
     register_adapter("fake", FakeAdapter)
     with pytest.raises(ValueError, match="already registered"):
         register_adapter("fake", FakeAdapter)
 
 
-def test_replacement_is_explicit():
+def test_replacement_is_explicit() -> None:
     """The test helper can replace a factory on purpose."""
     register_adapter("fake", FakeAdapter)
     register_adapter("fake", FakeAdapter, replace=True)
     assert isinstance(get_adapter(SIMPLE_REGISTRATION, backend=_fake_backend()), FakeAdapter)
 
 
-def test_invalid_registration_inputs_raise():
+def test_invalid_registration_inputs_raise() -> None:
     """The engine and the factory are validated."""
     with pytest.raises(ValueError, match="non-empty"):
         register_adapter("", FakeAdapter)
@@ -77,7 +77,7 @@ def test_invalid_registration_inputs_raise():
         register_adapter("fake", "not callable")  # type: ignore[arg-type]
 
 
-def test_clear_adapter_registry():
+def test_clear_adapter_registry() -> None:
     """Clearing removes every factory."""
     register_adapter("fake", FakeAdapter)
     clear_adapter_registry()

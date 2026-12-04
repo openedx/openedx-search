@@ -1,5 +1,6 @@
 """Tests for the consumer API contracts."""
 
+from collections.abc import Iterator
 from datetime import timedelta
 
 import pytest
@@ -21,7 +22,7 @@ FAKE_BACKENDS = {
 
 
 @pytest.fixture
-def fake_adapter():
+def fake_adapter() -> Iterator[FakeAdapter]:
     """Register the simple use case and a recording adapter for it."""
     register_use_case(SIMPLE_REGISTRATION)
     adapter = FakeAdapter(
@@ -36,13 +37,13 @@ def fake_adapter():
         yield adapter
 
 
-def test_mint_credential_rejects_non_positive_expiry():
+def test_mint_credential_rejects_non_positive_expiry() -> None:
     """A credential must have a positive lifetime."""
     with pytest.raises(ValueError, match="must be positive"):
         mint_credential("studio_course", CredentialScope(), timedelta(0))
 
 
-def test_upsert_validates_and_sends_the_batch(fake_adapter):
+def test_upsert_validates_and_sends_the_batch(fake_adapter: FakeAdapter) -> None:
     """A valid batch reaches the adapter and returns its receipt."""
     receipt = upsert("simple", [{"id": "doc-1", "title": "Hello"}])
 
@@ -50,7 +51,7 @@ def test_upsert_validates_and_sends_the_batch(fake_adapter):
     assert fake_adapter.calls == [("upsert", ({"id": "doc-1", "title": "Hello"},), None)]
 
 
-def test_upsert_rejects_invalid_documents(fake_adapter):
+def test_upsert_rejects_invalid_documents(fake_adapter: FakeAdapter) -> None:
     """Validation happens before the adapter call."""
     with pytest.raises(DocumentError, match="required field 'title'"):
         upsert("simple", [{"id": "doc-1"}])
@@ -59,7 +60,7 @@ def test_upsert_rejects_invalid_documents(fake_adapter):
 
 
 @pytest.mark.usefixtures("fake_adapter")
-def test_upsert_requires_a_batch():
+def test_upsert_requires_a_batch() -> None:
     """A string is not a batch, and an empty batch is rejected."""
     with pytest.raises(TypeError, match="sequence"):
         upsert("simple", "not a batch")
@@ -68,7 +69,7 @@ def test_upsert_requires_a_batch():
 
 
 @pytest.mark.usefixtures("fake_adapter")
-def test_upsert_unknown_use_case():
+def test_upsert_unknown_use_case() -> None:
     """The registration must exist."""
     with pytest.raises(UseCaseNotRegistered):
         upsert("missing", [{"id": "doc-1", "title": "Hello"}])
@@ -82,7 +83,7 @@ def test_upsert_unknown_use_case():
         (("doc-1",), ("doc-1",)),
     ],
 )
-def test_delete_by_primary_keys(fake_adapter, primary_keys, expected):
+def test_delete_by_primary_keys(fake_adapter: FakeAdapter, primary_keys, expected) -> None:
     """A key or a sequence is normalized to a tuple and reaches the adapter."""
     delete("simple", primary_keys)
 
@@ -101,7 +102,7 @@ def test_delete_by_primary_keys(fake_adapter, primary_keys, expected):
         ("a" * 469, ValueError, "maximum is 468"),
     ],
 )
-def test_delete_rejects_invalid_primary_keys(fake_adapter, primary_keys, error, message):
+def test_delete_rejects_invalid_primary_keys(fake_adapter: FakeAdapter, primary_keys, error, message) -> None:
     """Nothing reaches the adapter when a key is invalid."""
     with pytest.raises(error, match=message):
         delete("simple", primary_keys)
@@ -109,7 +110,7 @@ def test_delete_rejects_invalid_primary_keys(fake_adapter, primary_keys, error, 
     assert fake_adapter.calls == []
 
 
-def test_delete_by_filter(fake_adapter):
+def test_delete_by_filter(fake_adapter: FakeAdapter) -> None:
     """The abstract filter expression reaches the adapter unchanged."""
     expression = (FilterGroup((FilterTerm("title", ("Hello",)),)),)
 
@@ -119,7 +120,7 @@ def test_delete_by_filter(fake_adapter):
 
 
 @pytest.mark.usefixtures("fake_adapter")
-def test_delete_requires_exactly_one_form():
+def test_delete_requires_exactly_one_form() -> None:
     """A delete has keys or a filter, never both and never neither."""
     with pytest.raises(ValueError, match="exactly one"):
         delete("simple")
@@ -132,20 +133,20 @@ def test_delete_requires_exactly_one_form():
 
 
 @pytest.mark.usefixtures("fake_adapter")
-def test_delete_rejects_a_string_filter():
+def test_delete_rejects_a_string_filter() -> None:
     """A raw engine filter is not accepted."""
     with pytest.raises(TypeError, match="not a string"):
         delete("simple", filter="title = Hello")
 
 
 @pytest.mark.usefixtures("fake_adapter")
-def test_delete_rejects_an_empty_filter():
+def test_delete_rejects_an_empty_filter() -> None:
     """An empty filter would match everything."""
     with pytest.raises(ValueError, match="not be empty"):
         delete("simple", filter=())
 
 
-def test_check_write_delegates(fake_adapter):
+def test_check_write_delegates(fake_adapter: FakeAdapter) -> None:
     """One poll reaches the adapter and returns its receipt."""
     receipt = WriteReceipt(task_id=7)
 
@@ -156,14 +157,14 @@ def test_check_write_delegates(fake_adapter):
 
 
 @pytest.mark.usefixtures("fake_adapter")
-def test_check_write_rejects_a_non_receipt():
+def test_check_write_rejects_a_non_receipt() -> None:
     """The function only accepts a receipt from a write."""
     with pytest.raises(TypeError, match="WriteReceipt"):
         check_write("simple", "receipt")
 
 
 @pytest.mark.usefixtures("fake_adapter")
-def test_check_write_unknown_use_case():
+def test_check_write_unknown_use_case() -> None:
     """The registration must exist."""
     with pytest.raises(UseCaseNotRegistered):
         check_write("missing", WriteReceipt())
