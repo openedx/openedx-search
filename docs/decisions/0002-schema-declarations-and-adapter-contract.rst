@@ -125,12 +125,14 @@ The engine is a deployment choice, configured once per deployment:
 Resolution is per use case: override, then deployment default, then an error.
 The library ships no default engine.
 
-``api_key`` is the key the adapter uses for writes. ``search_api_key`` is the
-parent key for minting scoped search credentials, and Typesense requires it:
-the parent of a scoped key must allow only ``documents:search``, so the write key
-cannot mint one. Meilisearch mints tenant tokens from ``api_key`` and can omit
-it. ``url`` is the connection URL the backend uses, while ``public_url`` is the
-one the browser uses and defaults to ``url``. They differ when the engine is
+``api_key`` is the key the adapter sends, for writes and for the reads behind
+``search``; on Meilisearch it needs the ``search`` action in addition to the
+``settings.get`` read. ``search_api_key`` is the parent key for minting scoped
+search credentials, and Typesense requires it: the parent of a scoped key must
+allow only ``documents:search``, so the write key cannot mint one. Meilisearch
+mints tenant tokens from ``api_key`` and can omit it. ``url`` is the connection
+URL the backend uses, while ``public_url`` is the one the browser uses and
+defaults to ``url``. They differ when the engine is
 reachable internally but exposed through a proxy or a TLS terminator.
 ``engine``, ``url`` and ``api_key`` are required, ``search_api_key`` and
 ``public_url`` are optional, and any other key is rejected. The entry is typed
@@ -309,7 +311,9 @@ registration and backend and exposes these functions:
     rebuild(use_case, document_source)                  -> RebuildResult
 
 The consumer functions delegate to the adapter contract in section 3. The
-library adds only the behaviour below.
+library adds only the behaviour below. ``mint_credential`` defaults
+``expires_in`` to :data:`~openedx_search.api.DEFAULT_CREDENTIAL_LIFETIME`, 30
+minutes, so a consumer that omits it still gets a short-lived key.
 
 .. list-table::
    :header-rows: 1
@@ -319,7 +323,7 @@ library adds only the behaviour below.
      - Library-owned behaviour
    * - ``search``
      - ``search``
-     - none
+     - validate filter fields, text and paging
    * - ``mint_credential``
      - ``mint_credential``
      - none
@@ -329,7 +333,8 @@ library adds only the behaviour below.
        during rebuild
    * - ``delete``
      - ``delete``
-     - normalize ``primary_keys``; exactly one form; dual-write
+     - normalize ``primary_keys``; exactly one form; validate filter fields;
+       dual-write
    * - ``check_write``
      - ``check_write``
      - none; the worker owns backoff
@@ -341,29 +346,40 @@ library adds only the behaviour below.
 the browser queries the engine directly with a scoped credential, per ADR 0001
 Decision 7. Query terms are per request, not part of the schema.
 
+One request is a ``SearchQuery``: its ``text`` (an empty string matches every
+document), its ``filters`` (the same ``FilterExpression`` ``delete`` accepts)
+and one page. ``offset`` is non-negative and ``limit`` is positive, 20 by
+default. ``SearchQuery`` checks all of this before the adapter sees it. An
+adapter rejects a page its engine cannot return in full. Whether ``total`` in
+``SearchResult`` is exact is an engine property, reported in
+``SearchResult.total_is_exact`` and never assumed.
+
 Filters are exact matches. ``FilterExpression`` is a sequence of
 ``FilterGroup`` values combined with AND, and each group holds ``FilterTerm``
 values combined with OR. Studio's tenant filter is one group with ``org IN
 [...]`` and ``access_id IN [...]``: the fields are alternatives, not
 requirements. Adapters render the expression in their own syntax, and raw engine
-filters never cross the API. Values are strings, integers, floats, booleans or a
-timezone-aware ``datetime``. A datetime is rendered as POSIX seconds, the same
-type documents accept. ``None`` is not a value: documents carry no nulls, and
-"field is absent"
-is a separate operator with its own engine syntax. The model covers exact
+filters never cross the API. ``search`` and ``delete`` check every term's field
+against the registration's schema before the adapter sees it: the field must be
+declared and filterable, and ``id`` is always allowed. Values are strings,
+integers, floats, booleans or a timezone-aware ``datetime``. A datetime is
+rendered as POSIX seconds, the same type documents accept. ``None`` is not a
+value: documents carry no nulls, and "field is absent" is a separate operator
+with its own engine syntax. The model covers exact
 matches combined with AND and
 OR. Negation, ranges and field-to-field comparisons are out of scope until a
 consumer needs one; adding it extends ``FilterTerm`` rather than the expression
 shape.
 
 ``mint_credential`` takes a ``CredentialScope`` of tenant filters and a
-positive ``expires_in`` lifetime as a ``timedelta``, and returns a
-``SearchCredential``. It is derived locally (Meilisearch tenant tokens,
-Typesense scoped search keys), so Django is not in the search path. The adapter
-converts ``expires_in`` to the engine's absolute expiry (Typesense's Unix
-timestamp, Meilisearch's expiry date). For Typesense the key embeds ``query_by``
-and ``query_by_weights`` from the schema, and deliberately not ``sort_by``:
-embedded parameters cannot be overridden, and the sort is a per-query choice.
+positive ``expires_in`` lifetime as a ``timedelta``, defaulting to 30 minutes,
+and returns a ``SearchCredential``. It is derived locally (Meilisearch tenant
+tokens, Typesense scoped search keys), so Django is not in the search path. The
+adapter converts ``expires_in`` to the engine's absolute expiry (Typesense's
+Unix timestamp, Meilisearch's expiry date). For Typesense the key embeds
+``query_by`` and ``query_by_weights`` from the schema, and deliberately not
+``sort_by``: embedded parameters cannot be overridden, and the sort is a
+per-query choice.
 
 ``SearchCredential`` carries ``url``, ``index_name`` and ``api_key``. A bare key
 is not enough for the browser: ``url`` is the backend's ``public_url``, a

@@ -6,11 +6,29 @@ from datetime import timedelta
 import pytest
 from django.test import override_settings
 
-from openedx_search.adapters import CredentialScope, FilterGroup, FilterTerm, WriteReceipt, register_adapter
-from openedx_search.api import DocumentError, check_write, delete, mint_credential, upsert
+from openedx_search.adapters import (
+    CredentialScope,
+    FilterGroup,
+    FilterTerm,
+    SearchCredential,
+    SearchQuery,
+    SearchResult,
+    WriteReceipt,
+    register_adapter,
+)
+from openedx_search.api import (
+    DEFAULT_CREDENTIAL_LIFETIME,
+    DocumentError,
+    check_write,
+    delete,
+    mint_credential,
+    search,
+    upsert,
+)
 from openedx_search.config import BackendConfig
 from openedx_search.registry import UseCaseNotRegistered, register_use_case
 from tests.fakes import SIMPLE_REGISTRATION, FakeAdapter
+from tests.fixtures import STUDIO_COURSE
 
 FAKE_BACKENDS = {
     "default": {"engine": "fake", "url": "http://fake", "api_key": "secret"},
@@ -33,10 +51,49 @@ def _fake_adapter() -> Iterator[FakeAdapter]:
         yield adapter
 
 
-def test_mint_credential_rejects_non_positive_expiry() -> None:
-    """A credential must have a positive lifetime."""
-    with pytest.raises(ValueError, match="must be positive"):
-        mint_credential("studio_course", CredentialScope(), timedelta(0))
+def test_mint_credential_delegates(fake_adapter: FakeAdapter) -> None:
+    """The scope and lifetime reach the adapter and its credential is returned."""
+    scope = CredentialScope(filters=(FilterGroup((FilterTerm("org", ("openedx",)),)),))
+
+    credential = mint_credential("simple", scope, timedelta(hours=1))
+
+    assert credential == SearchCredential(url="http://fake", index_name="simple_index", api_key="key")
+    assert fake_adapter.calls[-1] == ("mint_credential", scope, timedelta(hours=1))
+
+
+def test_mint_credential_default_lifetime(fake_adapter: FakeAdapter) -> None:
+    """The lifetime defaults to a 30 minute window."""
+    scope = CredentialScope(filters=(FilterGroup((FilterTerm("org", ("openedx",)),)),))
+
+    mint_credential("simple", scope)
+
+    assert DEFAULT_CREDENTIAL_LIFETIME == timedelta(minutes=30)
+    assert fake_adapter.calls[-1] == ("mint_credential", scope, timedelta(minutes=30))
+
+
+@pytest.mark.parametrize(
+    ("scope", "expires_in", "error", "message"),
+    [
+        ((), timedelta(hours=1), TypeError, "CredentialScope"),
+        (CredentialScope(), 3600, TypeError, "timedelta"),
+        (CredentialScope(), timedelta(0), ValueError, "must be positive"),
+    ],
+)
+def test_mint_credential_rejects_invalid_arguments(
+    fake_adapter: FakeAdapter, scope, expires_in, error, message
+) -> None:
+    """Invalid input fails before the adapter is resolved."""
+    with pytest.raises(error, match=message):
+        mint_credential("simple", scope, expires_in)
+
+    assert fake_adapter.calls == []
+
+
+@pytest.mark.usefixtures("fake_adapter")
+def test_mint_credential_unknown_use_case():
+    """The registration must exist."""
+    with pytest.raises(UseCaseNotRegistered):
+        mint_credential("missing", CredentialScope(), timedelta(hours=1))
 
 
 def test_upsert_validates_and_sends_the_batch(fake_adapter: FakeAdapter) -> None:
@@ -108,7 +165,7 @@ def test_delete_rejects_invalid_primary_keys(fake_adapter: FakeAdapter, primary_
 
 def test_delete_by_filter(fake_adapter: FakeAdapter) -> None:
     """The abstract filter expression reaches the adapter unchanged."""
-    expression = (FilterGroup((FilterTerm("title", ("Hello",)),)),)
+    expression = (FilterGroup((FilterTerm("id", ("doc-1",)),)),)
 
     delete("simple", filter=expression)
 
@@ -142,6 +199,43 @@ def test_delete_rejects_an_empty_filter() -> None:
         delete("simple", filter=())
 
 
+@pytest.mark.parametrize(
+    "term",
+    [
+        FilterTerm("title", ("Hello",)),
+        FilterTerm("nope", ("x",)),
+    ],
+)
+def test_filters_reject_a_field_the_schema_cannot_filter(fake_adapter: FakeAdapter, term: FilterTerm) -> None:
+    """A declared-but-unfilterable or undeclared field fails before the adapter."""
+    expression = (FilterGroup((term,)),)
+
+    with pytest.raises(ValueError, match=f"filter field {term.field!r}"):
+        search("simple", SearchQuery(filters=expression))
+    with pytest.raises(ValueError, match=f"filter field {term.field!r}"):
+        delete("simple", filter=expression)
+
+    assert fake_adapter.calls == []
+
+
+def test_filters_accept_the_primary_key_and_a_filterable_nested_field(
+    fake_adapter: FakeAdapter,
+) -> None:
+    """``id`` is always filterable and nested fields use their declared name."""
+    register_use_case(STUDIO_COURSE)
+    expression = (
+        FilterGroup((
+            FilterTerm("id", ("doc-1",)),
+            FilterTerm("tags.level0", ("openedx",)),
+        )),
+    )
+
+    search("studio_course", SearchQuery(filters=expression))
+    delete("studio_course", filter=expression)
+
+    assert [call[0] for call in fake_adapter.calls] == ["search", "delete"]
+
+
 def test_check_write_delegates(fake_adapter: FakeAdapter) -> None:
     """One poll reaches the adapter and returns its receipt."""
     receipt = WriteReceipt(task_id=7)
@@ -164,3 +258,21 @@ def test_check_write_unknown_use_case() -> None:
     """The registration must exist."""
     with pytest.raises(UseCaseNotRegistered):
         check_write("missing", WriteReceipt())
+
+
+def test_search_delegates_the_query_to_the_adapter(fake_adapter):
+    """The typed query reaches the adapter unchanged and its result is returned."""
+    query = SearchQuery(text="hello", limit=5)
+
+    result = search("simple", query)
+
+    assert fake_adapter.calls == [("search", query)]
+    assert result == SearchResult(documents=(), total=0)
+
+
+def test_search_requires_a_typed_query(fake_adapter):
+    """A raw mapping is not a query, so nothing reaches the adapter."""
+    with pytest.raises(ValueError, match="SearchQuery"):
+        search("simple", {"text": "hello"})
+
+    assert fake_adapter.calls == []

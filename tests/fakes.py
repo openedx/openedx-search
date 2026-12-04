@@ -12,6 +12,7 @@ from openedx_search.adapters import (
     RebuildTarget,
     ReconcileResult,
     SearchCredential,
+    SearchQuery,
     SearchResult,
     WriteReceipt,
 )
@@ -67,16 +68,14 @@ class FakeAdapter(Adapter):
         self.calls.append(("check_write", receipt))
         return WriteReceipt(complete=True)
 
-    def search(self, query: Any) -> SearchResult:  # pragma: no cover - not called by the API tests
-        """Return no hits."""
+    def search(self, query: SearchQuery) -> SearchResult:
+        """Record the query and return no hits."""
+        self.calls.append(("search", query))
         return SearchResult(documents=(), total=0)
 
-    def mint_credential(  # pragma: no cover - not called by the API tests
-        self,
-        scope: CredentialScope,
-        expires_in: timedelta,
-    ) -> SearchCredential:
-        """Return a fixed credential."""
+    def mint_credential(self, scope: CredentialScope, expires_in: timedelta) -> SearchCredential:
+        """Record the request and return a fixed credential."""
+        self.calls.append(("mint_credential", scope, expires_in))
         return SearchCredential(url="http://fake", index_name=self.index, api_key="key")
 
 
