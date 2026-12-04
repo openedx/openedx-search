@@ -12,17 +12,13 @@ from openedx_search.config import BackendConfig
 from openedx_search.registry import UseCaseNotRegistered, register_use_case
 from tests.fakes import SIMPLE_REGISTRATION, FakeAdapter
 
-# The fixture name is also the argument name pytest resolves, so every test
-# that takes it shadows the fixture function.
-# pylint: disable=redefined-outer-name
-
 FAKE_BACKENDS = {
     "default": {"engine": "fake", "url": "http://fake", "api_key": "secret"},
 }
 
 
-@pytest.fixture
-def fake_adapter() -> Iterator[FakeAdapter]:
+@pytest.fixture(name="fake_adapter")
+def _fake_adapter() -> Iterator[FakeAdapter]:
     """Register the simple use case and a recording adapter for it."""
     register_use_case(SIMPLE_REGISTRATION)
     adapter = FakeAdapter(
