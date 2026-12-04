@@ -69,7 +69,7 @@ def test_a_document_must_be_a_mapping():
 
 
 def test_error_names_the_document_once():
-    """The label is applied at the validation boundary, not at every raise site."""
+    """The error starts with the document id, exactly once."""
     document = _document()
     document.pop("title")
 
@@ -116,7 +116,7 @@ def test_unknown_field_is_rejected():
 
 
 def test_field_names_must_be_strings():
-    """A non-string key cannot be addressed by the engines."""
+    """A non-string key if rejected, because cannot be addressed by the engines."""
     document = _document()
     document[1] = "value"
 
