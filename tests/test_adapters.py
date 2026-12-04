@@ -1,6 +1,6 @@
 """Tests for the adapter contract types."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -247,7 +247,7 @@ def test_filter_term_accepts_bool_and_float():
 
 def test_filter_term_keeps_an_aware_datetime():
     """Rendering converts a datetime to POSIX seconds, where the field type is known."""
-    moment = datetime(2023, 4, 5, 6, 7, 8, tzinfo=timezone.utc)
+    moment = datetime(2023, 4, 5, 6, 7, 8, tzinfo=UTC)
     term = FilterTerm("last_published", (moment,))
     assert term.values == (moment,)
 
