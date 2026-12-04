@@ -116,7 +116,7 @@ def test_unknown_field_is_rejected():
 
 
 def test_field_names_must_be_strings():
-    """A non-string key if rejected, because cannot be addressed by the engines."""
+    """A non-string key is rejected, because cannot be addressed by the engines."""
     document = _document()
     document[1] = "value"
 
@@ -253,7 +253,7 @@ def test_invalid_document_id_is_rejected():
 
 
 def test_too_long_document_id_is_rejected():
-    """An id above the filterable limit would fail only at the engine."""
+    """Reject an id above the filterable limit, because would fail at the engine."""
     with pytest.raises(DocumentError, match="maximum is 468"):
         validate_document(SCHEMA, _document(id="a" * (MAX_DOCUMENT_ID_BYTES + 1)))
 
