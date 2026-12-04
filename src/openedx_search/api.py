@@ -117,11 +117,7 @@ def delete(
     """
     registration = get_registration(use_case)
     keys = _normalize_primary_keys(primary_keys)
-    expression = (
-        None
-        if filter is None
-        else normalize_filter_expression(filter, raise_if_empty=True)
-    )
+    expression = None if filter is None else normalize_filter_expression(filter, raise_if_empty=True)
     if (keys is None) == (expression is None):
         raise ValueError("exactly one of primary_keys and filter is required")
     return get_adapter(registration).delete(primary_keys=keys, filter=expression)

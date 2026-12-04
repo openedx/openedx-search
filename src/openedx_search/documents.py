@@ -107,7 +107,7 @@ def _validate_required(
         field_parent = name.rsplit(".", 1)[0] if "." in name else None
         if field_parent != parent_name:
             continue
-        if name[len(prefix):] not in obj:
+        if name[len(prefix) :] not in obj:
             raise DocumentError(f"required field {name!r} is missing")
 
 
@@ -168,9 +168,7 @@ def _validate_scalar(field: Field, value: Any) -> None:
         raise DocumentError(f"field {field.name!r} must be {_type_name(field.type)}")
     integer_range = _INTEGER_RANGES.get(field.type)
     if integer_range is not None and not integer_range[0] <= value <= integer_range[1]:
-        raise DocumentError(
-            f"field {field.name!r} must be between {integer_range[0]} and {integer_range[1]}"
-        )
+        raise DocumentError(f"field {field.name!r} must be between {integer_range[0]} and {integer_range[1]}")
 
 
 def _matches_type(field_type: FieldType, value: Any) -> bool:

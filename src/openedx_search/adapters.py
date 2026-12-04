@@ -378,8 +378,7 @@ def get_adapter(
     factory = _adapter_factories.get(backend.engine)
     if factory is None:
         raise AdapterNotRegistered(
-            f"no adapter is registered for engine {backend.engine!r}; "
-            "register one with register_adapter()"
+            f"no adapter is registered for engine {backend.engine!r}; register one with register_adapter()"
         )
     return factory(registration, backend)
 
