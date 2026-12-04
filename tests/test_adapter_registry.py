@@ -12,6 +12,10 @@ FAKE_BACKENDS = {
 }
 
 
+class _ReplacementAdapter(FakeAdapter):
+    """A distinct factory for the replacement test."""
+
+
 def test_get_adapter_builds_the_backend_adapter() -> None:
     """get_adapter() normally uses the default backend and instantiates its adapter."""
     register_adapter("fake", FakeAdapter)
@@ -61,10 +65,10 @@ def test_duplicate_registration_raises() -> None:
 
 
 def test_replacement_is_explicit() -> None:
-    """The test helper can replace a factory on purpose."""
+    """replace=True installs the new factory."""
     register_adapter("fake", FakeAdapter)
-    register_adapter("fake", FakeAdapter, replace=True)
-    assert isinstance(get_adapter(SIMPLE_REGISTRATION, backend=_fake_backend()), FakeAdapter)
+    register_adapter("fake", _ReplacementAdapter, replace=True)
+    assert isinstance(get_adapter(SIMPLE_REGISTRATION, backend=_fake_backend()), _ReplacementAdapter)
 
 
 def test_invalid_registration_inputs_raise() -> None:
@@ -89,6 +93,6 @@ def test_clear_adapter_registry() -> None:
             get_adapter(SIMPLE_REGISTRATION)
 
 
-def _fake_backend():
+def _fake_backend() -> BackendConfig:
     """Build a backend without touching Django settings."""
     return BackendConfig(name="fake", engine="fake", url="http://fake", api_key="secret")
