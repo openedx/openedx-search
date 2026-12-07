@@ -312,8 +312,8 @@ registration and backend and exposes these functions:
 
 The consumer functions delegate to the adapter contract in section 3. The
 library adds only the behaviour below. ``mint_credential`` defaults
-``expires_in`` to :data:`~openedx_search.api.DEFAULT_CREDENTIAL_LIFETIME`, 30
-minutes, so a consumer that omits it still gets a short-lived key.
+``expires_in`` to ``DEFAULT_CREDENTIAL_LIFETIME``, 30 minutes, so a consumer
+that omits it still gets a short-lived key.
 
 .. list-table::
    :header-rows: 1
