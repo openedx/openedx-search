@@ -52,6 +52,7 @@ __all__ = [
 type DocumentSource = Callable[[], Iterable[DocumentBatch]]
 
 DEFAULT_CREDENTIAL_LIFETIME = timedelta(minutes=30)
+"""The lifetime of a minted credential when the caller does not pass one."""
 
 
 class RebuildInProgress(RuntimeError):
