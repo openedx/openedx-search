@@ -260,8 +260,9 @@ applies the embedded filter to every search.
 
 `0002-schema-declarations-and-adapter-contract.rst`_ describes
 ``FilterExpression`` as exact matches, with ranges extending ``FilterTerm``
-rather than the expression shape. The ``start_date`` term is that range: the
-credential API must accept a ``<=`` range before learner search can ship.
+rather than the expression shape. ``FilterTerm`` now takes an ordered operator
+(``<=``, ``<``, ``>=``, ``>``) on one number or aware datetime, which is the
+``start_date`` term. Each adapter renders it in its own syntax.
 
 4. Visibility the filter cannot express is not indexed
 ======================================================
@@ -436,9 +437,9 @@ Consequences
   partition, so a learner without the gate does not see gated blocks in search.
   Today's post-filter keeps them for the access-denied message; the change is
   deliberate but is a product choice.
-* **The credential API needs a range term.** ``start_date <= now`` is not an
-  exact match. The ``CredentialScope``/``FilterTerm`` extension is a
-  prerequisite for this surface, not an optional refinement.
+* **The credential needs a range term.** ``start_date <= mint time`` is not an
+  exact match. ``FilterTerm`` supports ordered comparisons; the Meilisearch
+  renderer must list ``start_date`` as filterable in the learner index.
 * **Authorization moves into two places.** The LMS checks enrollment and course
   access at mint time; the index fields enforce the per-block rules, with the
   effective ancestor-merged access and one ANDed term per partition. Tests must

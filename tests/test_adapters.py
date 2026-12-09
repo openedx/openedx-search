@@ -7,6 +7,7 @@ import pytest
 from openedx_search.adapters import (
     CredentialScope,
     FilterGroup,
+    FilterOperator,
     FilterTerm,
     RebuildTarget,
     SearchCredential,
@@ -237,6 +238,59 @@ def test_filter_term_rejects_a_naive_datetime() -> None:
     """A naive datetime would use the local timezone, which is ambiguous."""
     with pytest.raises(ValueError, match="timezone-aware"):
         FilterTerm("last_published", (datetime(2023, 4, 5, 6, 7, 8),))
+
+
+def test_filter_term_defaults_to_exact_match() -> None:
+    """A term without an operator matches any of its values."""
+    term = FilterTerm("org", ("openedx",))
+
+    assert term.operator is FilterOperator.IN
+
+
+def test_filter_term_accepts_a_release_date_cutoff() -> None:
+    """A learner credential hides blocks released after the mint time."""
+    mint_time = datetime(2026, 12, 8, tzinfo=UTC)
+    term = FilterTerm("start_date", (mint_time,), FilterOperator.LE)
+
+    assert term.operator is FilterOperator.LE
+    assert term.values == (mint_time,)
+
+
+@pytest.mark.parametrize("operator", [FilterOperator.LT, FilterOperator.GE, FilterOperator.GT])
+def test_filter_term_accepts_every_comparison(operator) -> None:
+    """Each ordered comparison takes one number."""
+    assert FilterTerm("count", (3,), operator).operator is operator
+
+
+def test_filter_term_accepts_the_operator_as_text() -> None:
+    """The operator may be given by its symbol."""
+    assert FilterTerm("count", (3,), "<=").operator is FilterOperator.LE
+
+
+def test_filter_term_rejects_an_unknown_operator() -> None:
+    """Negation and other operators are not part of the contract."""
+    with pytest.raises(ValueError, match="invalid filter operator"):
+        FilterTerm("count", (3,), "!=")
+
+
+@pytest.mark.parametrize("operator", [FilterOperator.LE, FilterOperator.LT])
+def test_comparison_takes_exactly_one_value(operator) -> None:
+    """A range with several values has no single meaning."""
+    with pytest.raises(ValueError, match="exactly one value"):
+        FilterTerm("count", (1, 2), operator)
+
+
+@pytest.mark.parametrize("value", ["2026-12-08", True])
+def test_comparison_rejects_strings_and_booleans(value) -> None:
+    """Ordering is defined for numbers and datetimes only."""
+    with pytest.raises(TypeError, match="needs a number or a datetime"):
+        FilterTerm("start_date", (value,), FilterOperator.GE)
+
+
+def test_comparison_rejects_a_naive_datetime() -> None:
+    """A cutoff without a timezone depends on the server's clock."""
+    with pytest.raises(ValueError, match="timezone-aware"):
+        FilterTerm("start_date", (datetime(2026, 12, 8),), FilterOperator.LE)
 
 
 def test_filter_term_rejects_none() -> None:
