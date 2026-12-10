@@ -262,6 +262,38 @@ def test_filter_term_accepts_every_comparison(operator) -> None:
     assert FilterTerm("count", (3,), operator).operator is operator
 
 
+def test_filter_term_accepts_an_equality_on_one_value() -> None:
+    """EQ matches exactly one value; it is the single-value form of IN."""
+    term = FilterTerm("course", ("course-v1:edX+DemoX+2026",), FilterOperator.EQ)
+
+    assert term.operator is FilterOperator.EQ
+    assert term.values == ("course-v1:edX+DemoX+2026",)
+
+
+@pytest.mark.parametrize("value", [3, 2.5, True, datetime(2026, 12, 8, tzinfo=UTC)])
+def test_equality_accepts_every_scalar_type(value) -> None:
+    """Equality is not limited to numbers, unlike the ordered comparisons."""
+    assert FilterTerm("field", (value,), FilterOperator.EQ).values == (value,)
+
+
+def test_equality_takes_exactly_one_value() -> None:
+    """Several values are IN, not EQ."""
+    with pytest.raises(ValueError, match="exactly one value"):
+        FilterTerm("org", ("a", "b"), FilterOperator.EQ)
+
+
+def test_equality_rejects_an_empty_string() -> None:
+    """An empty value would match nothing useful."""
+    with pytest.raises(ValueError, match="must not be empty"):
+        FilterTerm("org", ("",), FilterOperator.EQ)
+
+
+def test_equality_rejects_a_naive_datetime() -> None:
+    """A datetime value needs a timezone, as it does for ranges."""
+    with pytest.raises(ValueError, match="timezone-aware"):
+        FilterTerm("start_date", (datetime(2026, 12, 8),), FilterOperator.EQ)
+
+
 def test_filter_term_accepts_the_operator_as_text() -> None:
     """The operator may be given by its symbol."""
     assert FilterTerm("count", (3,), "<=").operator is FilterOperator.LE

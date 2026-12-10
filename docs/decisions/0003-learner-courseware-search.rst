@@ -222,7 +222,7 @@ index, and a tenant token that embeds this filter:
 
 .. code-block:: text
 
-   course IN ["course-v1:edX+DemoX+2026"]
+   course = "course-v1:edX+DemoX+2026"
    AND content_groups IN ["cohort:public", "cohort:cohort-a"]
    AND content_groups IN ["enrollment:public", "enrollment:audit"]
    AND start_date <= 1798761600

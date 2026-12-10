@@ -70,18 +70,28 @@ class FilterOperator(StrEnum):
     """
     How a term compares its field to its values.
 
-    ``IN`` matches any listed value. The four comparisons take exactly one
-    value and match documents whose field is ordered against it, for example
-    ``start_date <= <mint time>`` for a release-date cutoff.
+    ``IN`` matches any listed value, and ``EQ`` matches one value; both are
+    exact membership, and adapters render each in their own syntax. The four
+    comparisons take exactly one value and match documents whose field is
+    ordered against it, for example ``start_date <= <mint time>`` for a
+    release-date cutoff.
     """
 
     IN = "in"
+    EQ = "="
     LE = "<="
     LT = "<"
     GE = ">="
     GT = ">"
 
 
+_SINGLE_VALUE_OPERATORS = frozenset({
+    FilterOperator.EQ,
+    FilterOperator.LE,
+    FilterOperator.LT,
+    FilterOperator.GE,
+    FilterOperator.GT,
+})
 _RANGE_OPERATORS = frozenset({FilterOperator.LE, FilterOperator.LT, FilterOperator.GE, FilterOperator.GT})
 
 
@@ -124,11 +134,11 @@ class FilterTerm:
             elif not isinstance(value, (bool, int, float)):
                 raise TypeError(f"invalid filter value {value!r}")
 
-        if operator in _RANGE_OPERATORS:
+        if operator in _SINGLE_VALUE_OPERATORS:
             if len(values) != 1:
                 raise ValueError(f"a {operator.value} term takes exactly one value")
-            if isinstance(values[0], (str, bool)):
-                raise TypeError(f"a {operator.value} term needs a number or a datetime")
+        if operator in _RANGE_OPERATORS and isinstance(values[0], (str, bool)):
+            raise TypeError(f"a {operator.value} term needs a number or a datetime")
         object.__setattr__(self, "values", values)
         object.__setattr__(self, "operator", operator)
 
