@@ -170,7 +170,7 @@ same set the current indexer writes. The schema is version 1:
    * - ``usage_key``
      - The block's usage key, used to navigate to the block. Not searchable
        and not filterable.
-   * - ``course``
+   * - ``context_key``
      - The course key. The credential always restricts it, so the field is
        filterable but not facetable.
    * - ``display_name``
@@ -222,7 +222,7 @@ and a tenant token that embeds this filter:
 
 .. code-block:: text
 
-   course = "course-v1:edX+DemoX+2026"
+   context_key = "course-v1:edX+DemoX+2026"
    AND content_groups IN ["cohort:public", "cohort:cohort-a"]
    AND content_groups IN ["enrollment:public", "enrollment:audit"]
    AND start_date <= 1798761600
