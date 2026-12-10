@@ -157,6 +157,7 @@ Each adapter implements ``openedx_search.adapters.Adapter``:
     upsert(documents, target=None)                         -> WriteReceipt
     delete(primary_keys=None, *, filter=None, target=None) -> WriteReceipt
     check_write(receipt)                                   -> WriteReceipt
+    check_writes(receipts)                                 -> tuple[WriteReceipt, ...]
     search(query)                                          -> SearchResult
     mint_credential(scope, expires_in)                     -> SearchCredential
 
@@ -175,9 +176,12 @@ absent.
 
 The second is ``Adapter.validate_schema()``, which covers what the first cannot:
 capabilities the neutral model allows but this particular adapter cannot
-represent. Every adapter implements it. It is a no-op for Meilisearch and
-Typesense, and the hook for an adapter with a narrower feature set, which raises
-``UnsupportedSchema`` naming the parts it cannot represent.
+represent. Every adapter implements it. It is a no-op for Meilisearch, and the
+hook for an adapter with a narrower feature set, which raises
+``UnsupportedSchema`` naming the parts it cannot represent. Typesense uses it for
+two limits: it ranks ``query_by_weights`` into 16 levels, so a 17th searchable
+field would lose its declared order, and its adapter reserves the names of the
+hidden filter fields described with filters in "Consumers use a small API".
 
 ``register_use_case()`` does not call ``validate_schema()``; it validates the
 registration object and its index ownership only, so the registry never reads
@@ -280,6 +284,13 @@ HTTP 200 even when a document is rejected. The adapter reads every result line
 and raises ``WriteFailed`` when any line reports ``"success": false``, so a 200
 alone never marks a batch complete.
 
+``check_writes(receipts)`` checks a batch of receipts and preserves their order
+and each receipt's ``unit``. The base implementation loops ``check_write``; an
+adapter whose engine has a batch task endpoint overrides it, as Meilisearch does
+with ``GET /tasks?uids=``. It is an adapter method used by the rebuild worker,
+not part of the consumer API. A failed or unknown task raises ``WriteFailed``
+with the receipt's unit.
+
 ``begin_rebuild(target)`` creates and configures the target from
 ``self.schema``; the library mints the ``RebuildTarget(index, version,
 generation)`` and holds the lease before the call. The generation is unique to
@@ -289,8 +300,10 @@ with the same index and version prefix, except ``target`` and the live index. On
 Typesense the live index is the collection the alias points at, and after a swap
 it carries the same prefix, so a plain prefix delete would remove it.
 ``commit_rebuild(target)`` waits for the target's writes, swaps it into place
-and deletes the old target. ``abort_rebuild(target)`` discards it and never
-touches the lease. The library orchestrates these primitives in section 4.
+and deletes the old target. A failure after the swap leaves the target live.
+``abort_rebuild(target)`` discards it and never touches the lease; it is a no-op
+when the target is already live, which can happen when a commit swapped it and
+then failed to delete the old index. The library orchestrates these primitives in section 4.
 
 ``search`` and ``mint_credential`` are the read-side adapter methods; section 4
 describes their consumer contract.
@@ -342,6 +355,16 @@ that omits it still gets a short-lived key.
      - ``begin_rebuild``, ``commit_rebuild`` / ``abort_rebuild``
      - stream source; dual-write; accepted race
 
+The operator API also exposes ``indexes()`` and ``reconcile(use_case)``. They
+are for maintenance and deployment, not the frontend query path. ``indexes()``
+returns one ``IndexStatus`` per registration with the logical index, schema
+version, backend and active rebuild target. An entry carries an ``error`` when
+its backend or lease cannot be read, and the listing still returns the other
+entries. ``reconcile(use_case)`` creates
+missing indexes, applies the declared settings and returns the adapter's
+``ReconcileResult``; its ``changed`` flag reports whether anything drifted. A
+consumer can wrap both in its own management command or task.
+
 ``search`` is for maintenance and conformance, not the frontend search path:
 the browser queries the engine directly with a scoped credential, per ADR 0001
 Decision 7. Query terms are per request, not part of the schema.
@@ -352,7 +375,9 @@ and one page. ``offset`` is non-negative and ``limit`` is positive, 20 by
 default. ``SearchQuery`` checks all of this before the adapter sees it. An
 adapter rejects a page its engine cannot return in full. Whether ``total`` in
 ``SearchResult`` is exact is an engine property, reported in
-``SearchResult.total_is_exact`` and never assumed.
+``SearchResult.total_is_exact`` and never assumed. Typesense returns at most 250
+hits per page, and its ``found`` count is exact unless the search was cut off by
+``search_cutoff_ms``.
 
 Filters are exact matches. ``FilterExpression`` is a sequence of
 ``FilterGroup`` values combined with AND, and each group holds ``FilterTerm``
@@ -365,11 +390,21 @@ declared and filterable, and ``id`` is always allowed. Values are strings,
 integers, floats, booleans or a timezone-aware ``datetime``. A datetime is
 rendered as POSIX seconds, the same type documents accept. ``None`` is not a
 value: documents carry no nulls, and "field is absent" is a separate operator
-with its own engine syntax. The model covers exact
-matches combined with AND and
-OR. Negation, ranges and field-to-field comparisons are out of scope until a
-consumer needs one; adding it extends ``FilterTerm`` rather than the expression
-shape.
+with its own engine syntax. ``FilterTerm`` carries a ``FilterOperator``:
+``IN`` (the default), an explicit equality (``=``), or an ordered comparison
+(``<=``, ``<``, ``>=``, ``>``) on one number or timezone-aware datetime, which
+ADR 0003's ``start_date`` cutoff needs. Adapters render each operator in their
+own syntax. Groups combine with AND and the terms inside a group with OR.
+Negation and field-to-field comparisons are out of scope until a consumer needs
+one; adding one extends ``FilterTerm`` rather than the expression shape.
+
+Typesense's ``:=`` does not compare strings exactly: it compares tokenized
+values, so case, punctuation and accents are ignored (``ab`` matches ``a-b``
+and ``AB``). Its adapter writes a hidden ``<field>__exact`` companion holding
+the SHA-256 digest of each value of a filterable string field, and renders
+string filters against the digests. ``id`` is compared exactly and is filtered
+directly. The Typesense adapter refuses a filter on a field that is neither
+``id`` nor declared ``filterable``, which Meilisearch rejects at the engine.
 
 ``mint_credential`` takes a ``CredentialScope`` of tenant filters and a
 positive ``expires_in`` lifetime as a ``timedelta``, defaulting to 30 minutes,
@@ -380,6 +415,10 @@ Unix timestamp, Meilisearch's expiry date). For Typesense the key embeds
 ``query_by`` and ``query_by_weights`` from the schema, and deliberately not
 ``sort_by``: embedded parameters cannot be overridden, and the sort is a
 per-query choice.
+A Typesense scoped key cannot name a collection, and one ``search_api_key``
+serves every use case on a backend, so every document also carries a hidden
+``__index`` digest of its logical index and every key filters on it. A key
+minted for one index finds nothing in another.
 
 ``SearchCredential`` carries ``url``, ``index_name`` and ``api_key``. A bare key
 is not enough for the browser: ``url`` is the backend's ``public_url``, a
@@ -421,10 +460,20 @@ keeps the lease across a cache restart, but it is not a checkpoint: a crashed
 rebuild is discarded and restarts from the beginning, and the lease TTL bounds
 how long it blocks the next rebuild.
 
-The source is a callable returning an iterator of batches, invoked in the rebuild
-worker, so a consumer can page through its database without materializing the
-corpus. Each batch goes to the target and is confirmed with ``check_write``
-before the next is requested. While a same-version target is recorded, ``upsert``
+The source is a callable returning an iterator of ``SourceBatch(unit,
+documents)`` values, invoked in the rebuild worker, so a consumer can page
+through its database without materializing the corpus. A single wait for
+pending writes is bounded at five minutes; exceeding it aborts the target and
+releases the lease. ``unit`` is the
+consumer's identifier for the batch, such as a course id. The library copies it
+onto each queued ``WriteReceipt`` and into a ``WriteFailed``, so a failure names
+the unit even when the window holds several. The unit is a label, not a
+checkpoint: a crashed rebuild is still discarded. The rebuild keeps up to
+``OPENEDX_SEARCH_REBUILD_WINDOW`` unconfirmed batches, defaulting to 20. When the
+window is full it checks the pending batches with ``check_writes`` and waits for
+the oldest to finish, and it drains the window before the swap; the next batch
+does not wait for the previous one. This is the bounded window measured in
+openedx-platform's ADR 0003. While a same-version target is recorded, ``upsert``
 and ``delete`` submit to both the live index and the target.
 ``commit_rebuild`` swaps the target in and deletes the old target; any failure
 aborts it.
@@ -433,8 +482,11 @@ A reindex is not a consistent snapshot. The document source reads from the
 consumer's database while writes continue. If a write reaches the target before
 the source writes the same document from an older read, the source's version
 wins in the target. A delete followed by the source yielding the deleted
-document has the same effect. The window is bounded by the time between the
-source's read and its write to the target. This matches the current
+document has the same effect. A writer can also read the lease just before an
+abort and then attempt the target write after the target is deleted: the live
+write succeeds and the target write raises, and the retry sees no lease and
+succeeds, so it is a spurious error rather than data loss. The window is bounded
+by the time between the source's read and its write to the target. This matches the current
 ``content/search`` rebuild and the dual-write recipe Typesense documents for
 zero-downtime reindexing. A migration has no such window because its writers are
 stopped.
