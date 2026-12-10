@@ -9,54 +9,129 @@ to the adapter for the configured backend. The registry helpers in
 
 from __future__ import annotations
 
+import logging
+import time
+from collections import deque
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
+from uuid import uuid4
+
+from django.core.cache.backends.base import BaseCache
+from django.core.exceptions import ImproperlyConfigured
+from django.db import DatabaseError
 
 from .adapters import (
+    Adapter,
     CredentialScope,
     DocumentBatch,
+    DriftStatus,
     FilterExpression,
+    IncompatibleChange,
+    IndexDrift,
     PrimaryKey,
     RebuildTarget,
+    ReconcileResult,
     SearchCredential,
     SearchQuery,
     SearchResult,
+    WriteFailed,
     WriteReceipt,
     get_adapter,
     normalize_filter_expression,
 )
+from .config import (
+    REBUILD_LEASE_SECONDS,
+    get_backend_config,
+    get_rebuild_cache,
+    get_rebuild_window,
+    selected_backend_name,
+)
 from .documents import DocumentError, validate_documents
 from .filters import validate_filter_fields
-from .registry import get_registration
+from .registry import get_registration, iter_registrations
 from .schema import document_id_from_key, validate_document_id
+from .state import applied_state, record_applied, touch_applied
 
 __all__ = [
     "DEFAULT_CREDENTIAL_LIFETIME",
     "CredentialScope",
     "DocumentError",
     "DocumentSource",
+    "DriftStatus",
+    "IncompatibleChange",
+    "IndexDrift",
+    "IndexStatus",
     "RebuildInProgress",
     "RebuildResult",
+    "RebuildTimeout",
+    "ReconcileResult",
+    "SchemaVersionMismatch",
     "SearchCredential",
     "SearchQuery",
+    "SourceBatch",
     "check_write",
     "delete",
     "document_id_from_key",
+    "drift",
+    "indexes",
     "mint_credential",
     "rebuild",
+    "reconcile",
+    "reconcile_all",
     "search",
     "upsert",
 ]
 
-type DocumentSource = Callable[[], Iterable[DocumentBatch]]
+
+@dataclass(frozen=True)
+class SourceBatch:
+    """
+    One batch from a rebuild source, tagged with its consumer unit.
+
+    ``unit`` is the consumer's identifier for the batch, such as a course id.
+    It is copied onto the write receipt and into a ``WriteFailed`` raised for
+    the batch, so an error names the unit even when the window holds several.
+    """
+
+    unit: str
+    documents: DocumentBatch
+
+    def __post_init__(self) -> None:
+        """Validate the unit and the batch shape."""
+        if not isinstance(self.unit, str):
+            raise TypeError("unit must be a string")
+        if not self.unit:
+            raise ValueError("unit must be a non-empty string")
+        if isinstance(self.documents, (str, bytes)) or not isinstance(self.documents, Sequence):
+            raise TypeError("documents must be a sequence of mappings")
+
+
+type DocumentSource = Callable[[], Iterable[SourceBatch]]
 
 DEFAULT_CREDENTIAL_LIFETIME = timedelta(minutes=30)
 """The lifetime of a minted credential when the caller does not pass one."""
 
+log = logging.getLogger(__name__)
+
+_REBUILD_KEY_PREFIX = "openedx_search:rebuild:"
+_REBUILD_POLL_INTERVAL = 0.1
+_REBUILD_MAX_POLL_INTERVAL = 2.0
+_REBUILD_WAIT_TIMEOUT = 5 * 60
+
+log = logging.getLogger(__name__)
+
 
 class RebuildInProgress(RuntimeError):
     """A rebuild is already running for the use case."""
+
+
+class RebuildTimeout(RuntimeError):
+    """A rebuild waited too long for pending writes."""
+
+
+class SchemaVersionMismatch(RuntimeError):
+    """A writer cannot write its documents to the recorded rebuild target."""
 
 
 @dataclass(frozen=True)
@@ -67,6 +142,131 @@ class RebuildResult:
     documents: int
 
 
+@dataclass(frozen=True)
+class IndexStatus:
+    """
+    One registered use case, its applied state and its active rebuild.
+
+    ``error`` is set when the backend, the lease or the applied state cannot be
+    read for this entry; the other entries are still returned. ``version`` is
+    the registration's declared version; ``applied_version`` is what the last
+    create or rebuild commit recorded. ``fingerprint_matches`` is ``None`` when
+    no state is recorded and otherwise says whether the recorded declaration
+    matches the current one.
+    """
+
+    use_case: str
+    index: str
+    version: int
+    engine: str
+    backend: str
+    target: RebuildTarget | None = None
+    error: str | None = None
+    applied_version: int | None = None
+    fingerprint_matches: bool | None = None
+
+
+def _rebuild_key(use_case: str) -> str:
+    """Return the cache key of the use case's rebuild lease."""
+    return f"{_REBUILD_KEY_PREFIX}{use_case}"
+
+
+def _cached_target(use_case: str) -> RebuildTarget | None:
+    """Return the cached target, rejecting a corrupt cache value."""
+    target = get_rebuild_cache().get(_rebuild_key(use_case))
+    if target is not None and not isinstance(target, RebuildTarget):
+        raise RuntimeError("the rebuild cache holds an invalid target")
+    return target
+
+
+def _current_target(use_case: str, version: int) -> RebuildTarget | None:
+    """Return the active rebuild target, rejecting a version the writer cannot join."""
+    target = _cached_target(use_case)
+    if target is None:
+        return None
+    if target.version != version:
+        raise SchemaVersionMismatch(f"rebuild target version {target.version} does not match schema version {version}")
+    return target
+
+
+def _refresh_lease(cache: BaseCache, key: str, target: RebuildTarget) -> None:
+    """Refresh the lease, failing when another rebuild took it over."""
+    if cache.get(key) != target:
+        raise RebuildInProgress(f"the rebuild lease for {target.index!r} was lost")
+    if not cache.touch(key, REBUILD_LEASE_SECONDS):
+        raise RebuildInProgress(f"the rebuild lease for {target.index!r} was lost")
+
+
+def _replace_pending(adapter: Adapter, pending: deque[WriteReceipt]) -> None:
+    """Check the window once and keep the receipts that are still pending."""
+    updated = adapter.check_writes(tuple(pending))
+    pending.clear()
+    pending.extend(receipt for receipt in updated if not receipt.complete)
+
+
+def _wait_for_window(
+    adapter: Adapter,
+    pending: deque[WriteReceipt],
+    *,
+    cache: BaseCache,
+    key: str,
+    target: RebuildTarget,
+    window: int,
+) -> None:
+    """Wait until the window has room for another unconfirmed batch."""
+    interval = _REBUILD_POLL_INTERVAL
+    deadline = time.monotonic() + _REBUILD_WAIT_TIMEOUT
+    while len(pending) >= window:
+        if time.monotonic() >= deadline:
+            raise RebuildTimeout(f"the rebuild for {target.index!r} waited too long for pending writes")
+        _refresh_lease(cache, key, target)
+        _replace_pending(adapter, pending)
+        if len(pending) >= window:
+            time.sleep(interval)
+            interval = min(interval * 2, _REBUILD_MAX_POLL_INTERVAL)
+
+
+def _drain(
+    adapter: Adapter,
+    pending: deque[WriteReceipt],
+    *,
+    cache: BaseCache,
+    key: str,
+    target: RebuildTarget,
+) -> None:
+    """Wait for every pending receipt before the swap."""
+    interval = _REBUILD_POLL_INTERVAL
+    deadline = time.monotonic() + _REBUILD_WAIT_TIMEOUT
+    while pending:
+        if time.monotonic() >= deadline:
+            raise RebuildTimeout(f"the rebuild for {target.index!r} waited too long for pending writes")
+        _refresh_lease(cache, key, target)
+        _replace_pending(adapter, pending)
+        if pending:
+            time.sleep(interval)
+            interval = min(interval * 2, _REBUILD_MAX_POLL_INTERVAL)
+
+
+def _finish_rebuild(
+    adapter: Adapter,
+    target: RebuildTarget,
+    cache: BaseCache,
+    key: str,
+    *,
+    committed: bool,
+) -> None:
+    """Abort an uncommitted target and release the lease."""
+    try:
+        if not committed:
+            try:
+                adapter.abort_rebuild(target)
+            except Exception:  # pylint: disable=broad-exception-caught
+                log.exception("abort_rebuild failed for %s", target.name)
+    finally:
+        if cache.get(key) == target:
+            cache.delete(key)
+
+
 def upsert(use_case: str, documents: DocumentBatch) -> WriteReceipt:
     """
     Submit one bounded batch of documents for upsert.
@@ -75,8 +275,11 @@ def upsert(use_case: str, documents: DocumentBatch) -> WriteReceipt:
     validated against the registration's schema before it reaches the adapter,
     so both engines accept and reject the same documents.
 
-    The rebuild target dual-write lands with the rebuild lifecycle. Until then
-    the batch is submitted to the live index only.
+    During a same-version reindex the batch is also submitted to the rebuild
+    target. A target with a different schema version is a migration, whose
+    writers are stopped; submitting to it raises ``SchemaVersionMismatch``.
+    The returned receipt covers the live index; the rebuild confirms the
+    target's copy before it swaps.
     """
     registration = get_registration(use_case)
     if isinstance(documents, (str, bytes)) or not isinstance(documents, Sequence):
@@ -84,7 +287,12 @@ def upsert(use_case: str, documents: DocumentBatch) -> WriteReceipt:
     if not documents:
         raise ValueError("documents must not be empty")
     validate_documents(registration.schema, documents)
-    return get_adapter(registration).upsert(documents)
+    adapter = get_adapter(registration)
+    target = _current_target(use_case, registration.schema.version)
+    receipt = adapter.upsert(documents)
+    if target is not None:
+        adapter.upsert(documents, target=target)
+    return receipt
 
 
 def _normalize_primary_keys(
@@ -120,7 +328,8 @@ def delete(
     Exactly one of ``primary_keys`` and ``filter`` is required, and neither may
     be empty, so a bare call cannot empty an index. Every filter field must be
     declared and filterable in the registration's schema; ``id`` is always
-    allowed. The rebuild target dual-write lands with the rebuild lifecycle.
+    allowed. During a same-version reindex the delete is also submitted to the
+    target; a target with a different version raises ``SchemaVersionMismatch``.
     """
     registration = get_registration(use_case)
     keys = _normalize_primary_keys(primary_keys)
@@ -129,7 +338,12 @@ def delete(
         raise ValueError("exactly one of primary_keys and filter is required")
     if expression is not None:
         validate_filter_fields(registration.schema, expression)
-    return get_adapter(registration).delete(primary_keys=keys, filter=expression)
+    adapter = get_adapter(registration)
+    target = _current_target(use_case, registration.schema.version)
+    receipt = adapter.delete(primary_keys=keys, filter=expression)
+    if target is not None:
+        adapter.delete(primary_keys=keys, filter=expression, target=target)
+    return receipt
 
 
 def check_write(use_case: str, receipt: WriteReceipt) -> WriteReceipt:
@@ -140,11 +354,21 @@ def check_write(use_case: str, receipt: WriteReceipt) -> WriteReceipt:
     worker, per ADR 0001 Decision 9. A synchronous engine returns an
     already-complete receipt without a request. The worker calls this until the
     receipt is complete and raises when the engine reports a failed write.
+    It preserves ``receipt.unit`` and includes it in a ``WriteFailed``.
     """
     if not isinstance(receipt, WriteReceipt):
         raise TypeError("receipt must be a WriteReceipt")
     registration = get_registration(use_case)
-    return get_adapter(registration).check_write(receipt)
+    try:
+        updated = get_adapter(registration).check_write(receipt)
+    except WriteFailed as exc:
+        wrapped = exc.with_unit(receipt.unit)
+        if wrapped is exc:
+            raise
+        raise wrapped from exc
+    if updated.unit is None:
+        updated = replace(updated, unit=receipt.unit)
+    return updated
 
 
 def rebuild(use_case: str, document_source: DocumentSource) -> RebuildResult:
@@ -152,30 +376,38 @@ def rebuild(use_case: str, document_source: DocumentSource) -> RebuildResult:
     Rebuild a use case's index from a streamed document source.
 
     ``document_source`` is a zero-argument callable returning an iterator of
-    document batches. It is invoked in the rebuild worker and consumed one
-    batch at a time, so the consumer can page through its database without
-    materializing the corpus. Paging, resumability and progress reporting
-    belong to the source.
+    :class:`SourceBatch` values, consumed one batch at a time, so the consumer
+    can page through its database without materializing the corpus. Paging
+    belongs to the source; the rebuild does not resume after a crash.
+
+    Each ``SourceBatch`` carries a ``unit`` naming the consumer's batch, such as
+    a course. The unit is copied onto the queued receipt and into any
+    ``WriteFailed``, so a failure names it even when the window holds several
+    units. The unit is a label, not a checkpoint.
 
     There are two cases. A reindex keeps the schema version, so concurrent
     writes dual-write to the live index and the target and the swap is invisible
-    to readers. A migration changes the version, so the caller must stop every
-    writer first: the target cannot accept the old documents, and the live index
+    to readers. A migration changes the version, so every writer must stop
+    first: the target cannot accept the old documents, and the live index
     cannot accept the new ones.
 
-    The library mints a fresh target, acquires the rebuild lease with one atomic
+    It mints a fresh target, acquires the rebuild lease with one atomic
     ``cache.add``, and only then calls ``begin_rebuild(target)``, so a second
     rebuild fails with ``RebuildInProgress`` before it can clean anything. It
-    confirms each source batch, refreshes the lease between batches, and swaps
-    the target in only after its writes are complete. The target name includes a
+    keeps a bounded window of unconfirmed batches, checks them with the
+    adapter's ``check_writes`` when the window is full, refreshes the lease
+    between batches, drains the window, and only then swaps the target in.
+    ``OPENEDX_SEARCH_REBUILD_WINDOW`` sets the window and defaults to 20, the
+    value measured for the Studio reindex in ADR 0003. The target name includes a
     generation unique to this rebuild. ``begin_rebuild`` removes leftovers with
     the same index and version prefix, except the new target and the live index;
     on Typesense the live index is the collection the alias points at and shares
     the prefix after a swap. A reused target would keep documents deleted after
-    the crash, and the live index must never be removed. The worker checks its
-    lease before committing; a missing or different lease aborts the target. The
-    library releases the lease only when the key still holds its own target. A
-    failure aborts the target.
+    the crash, and the live index must never be removed. Before committing, it
+    checks that the lease still holds its own target; a missing or different
+    lease aborts the target. The lease is released only when the key still holds
+    its own target. A failure aborts the target. A single wait for pending
+    writes is bounded at five minutes; exceeding it aborts the target too.
 
     A reindex is not a consistent snapshot. If a write reaches the target
     before the source writes the same document from an older read, the
@@ -183,7 +415,255 @@ def rebuild(use_case: str, document_source: DocumentSource) -> RebuildResult:
     way if the source yields the deleted document afterwards. A migration has no
     such window because its writers are stopped.
     """
-    raise NotImplementedError("rebuild is implemented with the engine adapters")  # pragma: no cover
+    if not callable(document_source):
+        raise TypeError("document_source must be callable")
+    registration = get_registration(use_case)
+    schema = registration.schema
+    backend = get_backend_config(use_case)
+    adapter = get_adapter(registration, backend)
+    cache = get_rebuild_cache()
+    key = _rebuild_key(use_case)
+    target = RebuildTarget(
+        index=registration.index,
+        version=schema.version,
+        generation=uuid4().hex,
+    )
+    window = get_rebuild_window()
+    if not cache.add(key, target, timeout=REBUILD_LEASE_SECONDS):
+        raise RebuildInProgress(f"a rebuild is already running for {use_case!r}")
+
+    pending: deque[WriteReceipt] = deque()
+    documents = 0
+    committed = False
+    try:
+        adapter.begin_rebuild(target)
+        for batch in document_source():
+            _refresh_lease(cache, key, target)
+            if not isinstance(batch, SourceBatch):
+                raise TypeError("the document source must yield SourceBatch values")
+            if not batch.documents:
+                continue
+            validate_documents(schema, batch.documents)
+            try:
+                receipt = adapter.upsert(batch.documents, target=target)
+            except WriteFailed as exc:
+                wrapped = exc.with_unit(batch.unit)
+                if wrapped is exc:
+                    raise
+                raise wrapped from exc
+            receipt = replace(receipt, unit=batch.unit)
+            if not receipt.complete:
+                pending.append(receipt)
+            documents += len(batch.documents)
+            _wait_for_window(
+                adapter,
+                pending,
+                cache=cache,
+                key=key,
+                target=target,
+                window=window,
+            )
+        _drain(adapter, pending, cache=cache, key=key, target=target)
+        if cache.get(key) != target:
+            raise RebuildInProgress(f"the rebuild lease for {use_case!r} was taken over")
+        adapter.commit_rebuild(target)
+        committed = True
+        record_applied(registration, backend)
+        return RebuildResult(target=target, documents=documents)
+    finally:
+        _finish_rebuild(adapter, target, cache, key, committed=committed)
+
+
+def indexes() -> tuple[IndexStatus, ...]:
+    """Return the registered use cases, their applied state and active rebuilds."""
+    statuses = []
+    for registration in iter_registrations():
+        try:
+            backend = get_backend_config(registration.use_case)
+            target = _cached_target(registration.use_case)
+            state = applied_state(registration, backend)
+        except (ImproperlyConfigured, RuntimeError, DatabaseError) as exc:
+            statuses.append(
+                IndexStatus(
+                    use_case=registration.use_case,
+                    index=registration.index,
+                    version=registration.schema.version,
+                    engine="",
+                    backend="",
+                    error=str(exc),
+                )
+            )
+            continue
+        statuses.append(
+            IndexStatus(
+                use_case=registration.use_case,
+                index=registration.index,
+                version=registration.schema.version,
+                engine=backend.engine,
+                backend=backend.name,
+                target=target,
+                applied_version=None if state is None else state.version,
+                fingerprint_matches=(None if state is None else state.fingerprint == registration.schema.fingerprint()),
+            )
+        )
+    return tuple(statuses)
+
+
+def drift(use_case: str) -> IndexDrift:
+    """
+    Compare the use case's live index with its schema without changing anything.
+
+    The recorded applied state is checked first, so a schema version bump or a
+    declaration edited without a version bump is reported without asking the
+    engine. ``UNKNOWN`` means an index exists but no applied state is recorded;
+    an operator seeds it by reconciling with ``adopt=True``. Only when the
+    version and fingerprint match does the adapter compare the live settings.
+    """
+    registration = get_registration(use_case)
+    backend = get_backend_config(use_case)
+    return _drift(registration, backend)
+
+
+def _drift(
+    registration,
+    backend,
+    adapter: Adapter | None = None,
+) -> IndexDrift:
+    """Compare one registration against its recorded and live state."""
+    state = applied_state(registration, backend)
+    adapter = adapter or get_adapter(registration, backend)
+    if state is None:
+        report = adapter.drift()
+        if report.status in (
+            DriftStatus.MISSING,
+            DriftStatus.REBUILD_REQUIRED,
+            DriftStatus.INCOMPATIBLE,
+        ):
+            return report
+        return IndexDrift(registration.index, registration.schema.version, DriftStatus.UNKNOWN)
+    if state.version != registration.schema.version:
+        return IndexDrift(
+            registration.index,
+            registration.schema.version,
+            DriftStatus.REBUILD_REQUIRED,
+            live_version=state.version,
+        )
+    if state.fingerprint != registration.schema.fingerprint():
+        return IndexDrift(
+            registration.index,
+            registration.schema.version,
+            DriftStatus.SCHEMA_CHANGED,
+        )
+    return adapter.drift()
+
+
+def reconcile(use_case: str, *, adopt: bool = False) -> ReconcileResult:
+    """
+    Create the index if needed and apply the differences it can change in place.
+
+    It does not reindex documents; a schema version change needs ``rebuild``.
+    A difference the engine cannot change in place raises ``IncompatibleChange``.
+
+    ``adopt=True`` seeds the applied state for an index created before this
+    record existed. It applies only when no state is recorded, and it refuses an
+    engine that reports another version. Do not use it to hide a pending
+    migration.
+    """
+    registration = get_registration(use_case)
+    backend = get_backend_config(use_case)
+    adapter = get_adapter(registration, backend)
+    state = applied_state(registration, backend)
+    if adopt and state is None:
+        report = adapter.drift()
+        if report.live_version is not None and report.live_version != registration.schema.version:
+            raise IncompatibleChange(
+                f"index {registration.index!r} serves schema version {report.live_version}; "
+                f"version {registration.schema.version} cannot be adopted without a rebuild"
+            )
+    result = adapter.reconcile()
+    if result.created or (adopt and state is None):
+        record_applied(registration, backend)
+    else:
+        touch_applied(registration, backend)
+    return result
+
+
+def reconcile_all() -> tuple[IndexDrift, ...]:
+    """
+    Reconcile every registered use case, as a deploy does after ``migrate``.
+
+    Each schema is checked with ``validate_schema`` first. An index that is
+    missing or has drifted settings is reconciled, and a create records the
+    applied version and fingerprint. A version bump is left for its migration's
+    rebuild and logged, because the deploy that ships the new version has to
+    succeed before that rebuild can run. A declaration edited without a version
+    bump fails the deploy. An index with no recorded state, from a deployment
+    that predates that record, is logged and left alone until an operator seeds
+    it with ``reconcile(adopt=True)``. An incompatible index, or a change the
+    engine refuses while reconciling, does not stop the others; once every index
+    has been handled, ``IncompatibleChange`` names all of them, so a deploy fails
+    instead of leaving them divergent.
+
+    A use case that selects no backend (no per-use-case override and no
+    default) has search turned off, so it is logged and skipped. A selection
+    that names an undeclared backend still raises, because that is a typo
+    rather than a choice.
+
+    Returns each index's drift as found before reconciling, for the use cases
+    that select a backend.
+    """
+    reports = []
+    failures = []
+    for registration in iter_registrations():
+        if selected_backend_name(registration.use_case) is None:
+            log.info(
+                "Use case %s selects no search backend; not reconciling index %s",
+                registration.use_case,
+                registration.index,
+            )
+            continue
+        backend = get_backend_config(registration.use_case)
+        adapter = get_adapter(registration, backend)
+        adapter.validate_schema()
+        report = _drift(registration, backend, adapter)
+        reports.append(report)
+        if report.status is DriftStatus.SCHEMA_CHANGED:
+            failures.append(
+                f"{report.index} changed without a version bump; bump schema version {report.version} and rebuild"
+            )
+        elif report.status is DriftStatus.INCOMPATIBLE:
+            failures.append(
+                f"{report.index} cannot change {', '.join(report.differences)} in place; "
+                "bump the schema version and rebuild"
+            )
+        elif report.status is DriftStatus.REBUILD_REQUIRED:
+            log.warning(
+                "Index %s serves schema version %s; rebuild it to apply version %s",
+                report.index,
+                report.live_version,
+                report.version,
+            )
+        elif report.status is DriftStatus.UNKNOWN:
+            log.warning(
+                "Index %s has no recorded schema state; reconcile it with adopt=True to seed it",
+                report.index,
+            )
+        elif report.status is DriftStatus.IN_SYNC:
+            touch_applied(registration, backend)
+        else:
+            try:
+                result = adapter.reconcile()
+            except IncompatibleChange as error:
+                failures.append(str(error))
+                continue
+            if result.created:
+                record_applied(registration, backend)
+            else:
+                touch_applied(registration, backend)
+            log.info("Reconciled index %s (%s): %s", report.index, report.status, ", ".join(report.differences))
+    if failures:
+        raise IncompatibleChange("; ".join(failures))
+    return tuple(reports)
 
 
 def search(use_case: str, query: SearchQuery) -> SearchResult:
@@ -203,7 +683,7 @@ def search(use_case: str, query: SearchQuery) -> SearchResult:
     the adapter already performs for reconcile.
     """
     if not isinstance(query, SearchQuery):
-        raise ValueError("query must be a SearchQuery")
+        raise TypeError("query must be a SearchQuery")
     registration = get_registration(use_case)
     validate_filter_fields(registration.schema, query.filters)
     return get_adapter(registration).search(query)
@@ -226,7 +706,7 @@ def mint_credential(
 
     Returns a :class:`SearchCredential` with the public engine URL, the physical
     index name and the scoped key. The URL can differ from the backend's
-    connection URL, and the index name belongs to the adapter, so the browser
+    connection URL, and the physical index name is not derivable, so the browser
     needs all three rather than a bare key.
     """
     if not isinstance(scope, CredentialScope):

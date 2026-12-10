@@ -1,5 +1,7 @@
 """Tests for the engine-neutral schema model."""
 
+from dataclasses import replace
+
 import pytest
 
 from openedx_search.schema import (
@@ -27,6 +29,47 @@ def test_course_schema_is_valid() -> None:
     assert STUDIO_COURSE_SCHEMA.field("access_id").capabilities.filterable is True
 
 
+def test_fingerprint_is_stable_and_ignores_version() -> None:
+    """The digest covers the declaration, not the migration counter."""
+    first = STUDIO_COURSE_SCHEMA.fingerprint()
+    bumped = replace(STUDIO_COURSE_SCHEMA, version=STUDIO_COURSE_SCHEMA.version + 1)
+
+    assert first == bumped.fingerprint()
+    assert len(first) == 64
+    int(first, 16)
+
+
+def test_fingerprint_changes_when_a_field_changes() -> None:
+    """A different declaration at the same version has a different digest."""
+    base = IndexSchema(
+        name="fingerprint",
+        fields=(Field("id", FieldType.STRING, required=True), Field("title")),
+    )
+    changed = IndexSchema(
+        name="fingerprint",
+        fields=(Field("id", FieldType.STRING, required=True), Field("title", required=True)),
+    )
+
+    assert base.fingerprint() != changed.fingerprint()
+
+
+def test_fingerprint_changes_when_a_capability_changes() -> None:
+    """Capabilities are part of the declaration."""
+    base = IndexSchema(
+        name="fingerprint",
+        fields=(Field("id", FieldType.STRING, required=True), Field("title")),
+    )
+    changed = IndexSchema(
+        name="fingerprint",
+        fields=(
+            Field("id", FieldType.STRING, required=True),
+            Field("title", capabilities=Capabilities(sortable=True)),
+        ),
+    )
+
+    assert base.fingerprint() != changed.fingerprint()
+
+
 def test_document_id_from_key_is_stable() -> None:
     """The derived id keeps a readable slug and a stable hash suffix."""
     assert document_id_from_key("block-v1:edX+DemoX+type@html+block@abc") == (
@@ -50,6 +93,12 @@ def test_document_id_rejects_an_empty_key() -> None:
     """An empty key has no id."""
     with pytest.raises(ValueError, match="non-empty"):
         document_id_from_key("")
+
+
+def test_document_id_rejects_a_non_string_key() -> None:
+    """A key is a string."""
+    with pytest.raises(TypeError, match="key must be a string"):
+        document_id_from_key(1)
 
 
 def test_document_id_fits_the_engine_limit() -> None:
@@ -79,7 +128,7 @@ def test_validate_document_id_rejects_a_colon() -> None:
 
 def test_validate_document_id_rejects_non_strings() -> None:
     """Ids are strings, not integers or other objects."""
-    with pytest.raises(ValueError, match="invalid document id"):
+    with pytest.raises(TypeError, match="document id must be a string"):
         validate_document_id(1)
 
 

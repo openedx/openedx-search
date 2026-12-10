@@ -13,10 +13,11 @@ deliberately absent; add them when a consumer needs them.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
-from hashlib import blake2b
+from hashlib import blake2b, sha256
 
 __all__ = [
     "DOCUMENT_ID_PATTERN",
@@ -52,7 +53,9 @@ def document_id_from_key(key: str) -> str:
     The result matches ``DOCUMENT_ID_PATTERN`` and fits
     ``MAX_DOCUMENT_ID_BYTES``.
     """
-    if not isinstance(key, str) or not key:
+    if not isinstance(key, str):
+        raise TypeError("key must be a string")
+    if not key:
         raise ValueError("key must be a non-empty string")
     slug = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")
     slug = slug[:_MAX_SLUG_LENGTH].rstrip("-")
@@ -62,7 +65,9 @@ def document_id_from_key(key: str) -> str:
 
 def validate_document_id(value: object) -> str:
     """Return ``value`` when it is an engine-safe id, or raise ``ValueError``."""
-    if not isinstance(value, str) or not DOCUMENT_ID_PATTERN.match(value):
+    if not isinstance(value, str):
+        raise TypeError("document id must be a string")
+    if not DOCUMENT_ID_PATTERN.match(value):
         raise ValueError(f"invalid document id {value!r}")
     if len(value) > MAX_DOCUMENT_ID_BYTES:
         raise ValueError(f"document id is {len(value)} bytes; maximum is {MAX_DOCUMENT_ID_BYTES}")
@@ -315,3 +320,40 @@ class IndexSchema:
             if entry.name == name:
                 return entry
         raise KeyError(name)
+
+    def fingerprint(self) -> str:
+        """
+        Return a stable digest of the declaration, excluding ``version``.
+
+        The digest covers the schema name and every declared field, including
+        its type, array and required flags, free-form object flag and
+        capabilities. ``version`` is excluded on purpose: bumping it with the
+        same content is a deliberate migration, while a digest that changes at
+        the same version means the declaration was edited without the bump a
+        migration requires.
+        """
+        payload = {
+            "name": self.name,
+            "fields": [
+                {
+                    "name": entry.name,
+                    "type": entry.type.value,
+                    "array": entry.array,
+                    "additional_properties": entry.additional_properties,
+                    "required": entry.required,
+                    "capabilities": {
+                        "searchable": (
+                            {"order": entry.capabilities.searchable.order}
+                            if isinstance(entry.capabilities.searchable, Searchable)
+                            else entry.capabilities.searchable
+                        ),
+                        "filterable": entry.capabilities.filterable,
+                        "facetable": entry.capabilities.facetable,
+                        "sortable": entry.capabilities.sortable,
+                    },
+                }
+                for entry in self.fields
+            ],
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return sha256(canonical.encode(), usedforsecurity=False).hexdigest()
