@@ -98,7 +98,7 @@ Learner courseware search registers its own use case and index,
    * - ``studio_library_content``
      - ``studio_library``
      - Library components (draft and published)
-     - Users with "edit library" permission
+     - Users with "view library" permission
 
 The three registrations may share the parts of the document builder and schema
 that describe the same fields, but they are separate registrations with
