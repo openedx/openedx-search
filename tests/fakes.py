@@ -9,6 +9,8 @@ from openedx_search.adapters import (
     Adapter,
     CredentialScope,
     DocumentBatch,
+    DriftStatus,
+    IndexDrift,
     RebuildTarget,
     ReconcileResult,
     SearchCredential,
@@ -27,23 +29,30 @@ class FakeAdapter(Adapter):
         """Store the registration, backend and an empty call log."""
         super().__init__(registration, backend)
         self.calls: list[tuple[Any, ...]] = []
+        self.drift_status = DriftStatus.IN_SYNC
 
     def validate_schema(self) -> None:
         """Accept every schema."""
 
-    def reconcile(self) -> ReconcileResult:  # pragma: no cover - not called by the API tests
-        """Report no change."""
+    def drift(self) -> IndexDrift:
+        """Record the comparison and report ``drift_status``."""
+        self.calls.append(("drift",))
+        return IndexDrift(index=self.index, version=self.schema.version, status=self.drift_status)
+
+    def reconcile(self) -> ReconcileResult:
+        """Record the reconcile and report no change."""
+        self.calls.append(("reconcile",))
         return ReconcileResult(index=self.index, version=self.schema.version)
 
-    def begin_rebuild(self, target: RebuildTarget) -> None:  # pragma: no cover - not called by the API tests
+    def begin_rebuild(self, target: RebuildTarget) -> None:
         """Record the target creation."""
         self.calls.append(("begin_rebuild", target))
 
-    def commit_rebuild(self, target: RebuildTarget) -> None:  # pragma: no cover - not called by the API tests
+    def commit_rebuild(self, target: RebuildTarget) -> None:
         """Record the swap."""
         self.calls.append(("commit_rebuild", target))
 
-    def abort_rebuild(self, target: RebuildTarget) -> None:  # pragma: no cover - not called by the API tests
+    def abort_rebuild(self, target: RebuildTarget) -> None:
         """Record the abort."""
         self.calls.append(("abort_rebuild", target))
 
