@@ -65,7 +65,7 @@ accepts ``search_string``, ``page_size`` (default 20, maximum 100) and
 Two questions this ADR answers
 ==============================
 
-ADR 0001 left two questions open for this surface:
+ADR 0001 left two questions open for the learner courseware search use case:
 
 * Should Studio courseware search and learner courseware search share one
   index?
@@ -97,7 +97,7 @@ Learner courseware search registers its own use case and index,
      - Authoring tenant
    * - ``studio_library_content``
      - ``studio_library``
-     - Library authoring blocks
+     - Library components (draft and published)
      - Authoring tenant
 
 The three registrations may share the parts of the document builder and schema
@@ -180,7 +180,8 @@ same set the current indexer writes. The schema is version 1:
        ``problem``, ``vertical``, ...). Used to render the result, not to
        search or filter it.
    * - ``content``
-     - The block-type content returned by ``index_dictionary()``. A free-form
+     - The block-type content returned by ``index_dictionary()``. The shape
+       of this depends on the block_type. The schema only specifies a free-form
        object whose values are strings, so a new block type does not need a
        schema change for its text.
    * - ``content.problem_types``
