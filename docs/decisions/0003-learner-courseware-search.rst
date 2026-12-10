@@ -18,8 +18,8 @@ whether it shares an index with Studio, which documents and fields it needs,
 how the credential limits results to the learner's own content, and how a query
 is shaped.
 
-The current learner surface
-===========================
+The current learner use case
+============================
 
 Learner courseware search is the search bar in the courseware. The Learning MFE
 shows it when the ``courseware.mfe_courseware_search`` waffle flag is enabled,
@@ -93,12 +93,12 @@ Learner courseware search registers its own use case and index,
      - Course credential: enrollment, groups, release date
    * - ``studio_content``
      - ``studio_course``
-     - Course authoring blocks, drafts included
-     - Authoring tenant
+     - Course authoring blocks, drafts only
+     - Users with "edit course" permission
    * - ``studio_library_content``
      - ``studio_library``
      - Library components (draft and published)
-     - Authoring tenant
+     - Users with "edit library" permission
 
 The three registrations may share the parts of the document builder and schema
 that describe the same fields, but they are separate registrations with
@@ -217,8 +217,8 @@ index is published-only), and library fields (libraries are not courseware).
 
 The LMS mints the credential after it has checked that the user is enrolled and
 may access the course. The credential is an ordinary
-``SearchCredential``: public engine URL, ``learner_courseware`` as the physical
-index, and a tenant token that embeds this filter:
+``SearchCredential``: public engine URL, ``learner_courseware`` as the index,
+and a tenant token that embeds this filter:
 
 .. code-block:: text
 
@@ -330,14 +330,8 @@ This answers ADR 0001's second question. The complex rules are not pushed into
 the engine wholesale; they are reduced to the three fields the filter can
 enforce, and the remainder is excluded rather than approximated.
 
-5. Queries are relevance-only and paged
+5. Results are scoped by the credential
 =======================================
-
-The learner search sends text, a page and a page size. It sends no sort and no
-user-selected facets in version 1, because the MFE has neither. Relevance is
-the engine's ranking, with the ``sort`` rule from ADR 0002 inert because no
-sort parameter is present. The page size is 20 by default and 100 at most, the
-same contract as today.
 
 The credential's filters apply to every query, so the frontend cannot widen
 them. The result document carries ``usage_key`` for navigation,
@@ -345,11 +339,6 @@ them. The result document carries ``usage_key`` for navigation,
 and excerpts are rendered by the frontend library from the engine's native
 highlight fields; the LMS no longer computes an HTML excerpt with ``<b>`` tags,
 and the frontend must sanitize rendered content.
-
-The total is the engine's total. On Typesense the reported total can be capped
-by the collection's facet and pagination limits, so the frontend must treat it
-as an estimate when the engine says it is not exact, per ADR 0002's
-``SearchResult``.
 
 The library's server-side ``search`` API is not the learner frontend path. It
 stays for maintenance and conformance, as ADR 0002 describes.
@@ -446,6 +435,10 @@ Consequences
   effective ancestor-merged access and one ANDed term per partition. Tests must
   cover the negative cases, because an indexing or minting bug is a data
   exposure, not a bad result.
+* **One course per search.** The credential is minted per course, so a learner
+  can only search one course at a time. This is not a regression, because the
+  UI does not search across courses today, but a "search all courses" widget on
+  the learner dashboard would need a different credential design.
 * **No LMS query path.** The Learning MFE calls the engine, so the LMS no
   longer pays a request thread per keystroke and no longer needs the block
   structure to serve a search. The frontend carries the credential lifecycle
