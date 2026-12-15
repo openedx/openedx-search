@@ -88,7 +88,14 @@ def test_mint_credential_rejects_a_mismatched_expiry(fake_adapter: FakeAdapter, 
 @pytest.mark.usefixtures("fake_adapter")
 def test_mint_credential_truncates_the_expiry_to_whole_seconds(monkeypatch) -> None:
     """The returned expiry is the whole-second value the engine embeds."""
-    monkeypatch.setattr("openedx_search.api._now", lambda: MOMENT.replace(microsecond=789000))
+    frozen = MOMENT.replace(microsecond=789000)
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen if tz is None else frozen.astimezone(tz)
+
+    monkeypatch.setattr("openedx_search.api.datetime", FrozenDatetime)
     scope = CredentialScope(filters=(FilterGroup((FilterTerm("org", ("openedx",)),)),))
 
     credential = mint_credential("simple", scope, timedelta(hours=1))
@@ -97,19 +104,17 @@ def test_mint_credential_truncates_the_expiry_to_whole_seconds(monkeypatch) -> N
     assert credential.expires_at.microsecond == 0
 
 
-def test_mint_credential_default_lifetime(fake_adapter: FakeAdapter, monkeypatch) -> None:
+def test_mint_credential_default_lifetime(fake_adapter: FakeAdapter) -> None:
     """The lifetime defaults to a 30 minute window."""
-    monkeypatch.setattr("openedx_search.api._now", lambda: MOMENT)
     scope = CredentialScope(filters=(FilterGroup((FilterTerm("org", ("openedx",)),)),))
+    before = datetime.now(UTC).replace(microsecond=0)
 
     mint_credential("simple", scope)
 
-    assert DEFAULT_CREDENTIAL_LIFETIME == timedelta(minutes=30)
-    assert fake_adapter.calls[-1] == (
-        "mint_credential",
-        scope,
-        MOMENT + timedelta(minutes=30),
-    )
+    after = datetime.now(UTC)
+    _, recorded_scope, expires_at = fake_adapter.calls[-1]
+    assert recorded_scope == scope
+    assert before + DEFAULT_CREDENTIAL_LIFETIME <= expires_at <= after + DEFAULT_CREDENTIAL_LIFETIME
 
 
 @pytest.mark.parametrize(

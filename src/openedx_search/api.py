@@ -239,13 +239,8 @@ def mint_credential(
     if expires_in <= timedelta(0):
         raise ValueError("expires_in must be positive")
     registration = get_registration(use_case)
-    expires_at = (_now() + expires_in).replace(microsecond=0)
+    expires_at = (datetime.now(UTC) + expires_in).replace(microsecond=0)
     credential = get_adapter(registration).mint_credential(scope, expires_at)
     if credential.expires_at != expires_at:
         raise AdapterError("adapter returned a credential with a different expiry")
     return credential
-
-
-def _now() -> datetime:
-    """Return the current time in UTC."""
-    return datetime.now(UTC)
