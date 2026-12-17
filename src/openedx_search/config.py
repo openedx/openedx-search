@@ -13,16 +13,24 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from django.conf import settings
+from django.core.cache import InvalidCacheBackendError, caches
 from django.core.exceptions import ImproperlyConfigured
 
 __all__ = [
     "BackendConfig",
     "BackendNotConfigured",
     "BackendNotFound",
+    "DEFAULT_REBUILD_WINDOW",
+    "REBUILD_LEASE_SECONDS",
     "get_backend_config",
+    "get_rebuild_cache",
+    "get_rebuild_window",
+    "selected_backend_name",
 ]
 
 KNOWN_KEYS = frozenset({"engine", "url", "api_key", "search_api_key", "public_url"})
+DEFAULT_REBUILD_WINDOW = 20
+REBUILD_LEASE_SECONDS = 300
 
 
 class BackendNotConfigured(ImproperlyConfigured):
@@ -60,14 +68,43 @@ class BackendConfig:
         """Validate the connection settings."""
         for attribute in ("engine", "url", "api_key"):
             value = getattr(self, attribute)
-            if not isinstance(value, str) or not value:
+            if not isinstance(value, str):
+                raise TypeError(f"{attribute} must be a string")
+            if not value:
                 raise ValueError(f"{attribute} must be a non-empty string")
         if self.search_api_key is not None:
-            if not isinstance(self.search_api_key, str) or not self.search_api_key:
+            if not isinstance(self.search_api_key, str):
+                raise TypeError("search_api_key must be a string")
+            if not self.search_api_key:
                 raise ValueError("search_api_key must be a non-empty string")
         if self.public_url is not None:
-            if not isinstance(self.public_url, str) or not self.public_url:
+            if not isinstance(self.public_url, str):
+                raise TypeError("public_url must be a string")
+            if not self.public_url:
                 raise ValueError("public_url must be a non-empty string")
+
+
+def selected_backend_name(use_case: str | None = None) -> str | None:
+    """
+    Return the backend name a use case selects, or ``None`` when it selects none.
+
+    Resolution order: the per-use-case override, then the deployment default.
+    Raises ``BackendNotConfigured`` or ``BackendNotFound`` when those settings
+    have the wrong type, since that is a mistake rather than a choice.
+    """
+    overrides = getattr(settings, "OPENEDX_SEARCH_USE_CASE_BACKENDS", {}) or {}
+    if not isinstance(overrides, Mapping):
+        raise BackendNotConfigured("OPENEDX_SEARCH_USE_CASE_BACKENDS must be a mapping")
+
+    override = overrides.get(use_case) if use_case else None
+    if override is not None and not isinstance(override, str):
+        raise BackendNotFound(f"Search backend override for {use_case!r} must be a backend name")
+
+    default_name = getattr(settings, "OPENEDX_SEARCH_DEFAULT_BACKEND", None)
+    if default_name is not None and not isinstance(default_name, str):
+        raise BackendNotFound("OPENEDX_SEARCH_DEFAULT_BACKEND must be a backend name")
+
+    return override or default_name or None
 
 
 def get_backend_config(use_case: str | None = None) -> BackendConfig:
@@ -82,19 +119,7 @@ def get_backend_config(use_case: str | None = None) -> BackendConfig:
     if not isinstance(backends, Mapping):
         raise BackendNotConfigured("OPENEDX_SEARCH_BACKENDS must be a mapping")
 
-    overrides = getattr(settings, "OPENEDX_SEARCH_USE_CASE_BACKENDS", {}) or {}
-    if not isinstance(overrides, Mapping):
-        raise BackendNotConfigured("OPENEDX_SEARCH_USE_CASE_BACKENDS must be a mapping")
-
-    override = overrides.get(use_case) if use_case else None
-    if override is not None and not isinstance(override, str):
-        raise BackendNotFound(f"Search backend override for {use_case!r} must be a backend name")
-
-    default_name = getattr(settings, "OPENEDX_SEARCH_DEFAULT_BACKEND", None)
-    if default_name is not None and not isinstance(default_name, str):
-        raise BackendNotFound("OPENEDX_SEARCH_DEFAULT_BACKEND must be a backend name")
-
-    name = override or default_name
+    name = selected_backend_name(use_case)
     if not name:
         raise BackendNotConfigured(
             "No search backend is configured. Set OPENEDX_SEARCH_DEFAULT_BACKEND "
@@ -129,5 +154,37 @@ def get_backend_config(use_case: str | None = None) -> BackendConfig:
             search_api_key=search_api_key,
             public_url=public_url,
         )
-    except ValueError as exc:
+    except (TypeError, ValueError) as exc:
         raise BackendNotFound(f"Search backend {name!r}: {exc}") from exc
+
+
+def get_rebuild_cache():
+    """
+    Return the cache shared by the rebuild lease.
+
+    ``OPENEDX_SEARCH_CACHE_ALIAS`` selects it and defaults to ``default``. ADR
+    0002 requires a cache shared by every writer process, so a process-local
+    alias aborts a rebuild instead of corrupting it. Use a dedicated Redis
+    cache; the platform default is memcached, where an eviction loses the lease.
+    """
+    alias = getattr(settings, "OPENEDX_SEARCH_CACHE_ALIAS", "default")
+    if not isinstance(alias, str) or not alias:
+        raise ImproperlyConfigured("OPENEDX_SEARCH_CACHE_ALIAS must be a cache alias")
+    try:
+        return caches[alias]
+    except InvalidCacheBackendError as exc:
+        raise ImproperlyConfigured(f"OPENEDX_SEARCH_CACHE_ALIAS {alias!r} is not a configured cache") from exc
+
+
+def get_rebuild_window() -> int:
+    """
+    Return the number of unconfirmed rebuild tasks kept in flight.
+
+    ``OPENEDX_SEARCH_REBUILD_WINDOW`` defaults to 20, the value measured for the
+    Studio reindex in ADR 0003. A value of 1 restores the wait-per-batch
+    behavior.
+    """
+    window = getattr(settings, "OPENEDX_SEARCH_REBUILD_WINDOW", DEFAULT_REBUILD_WINDOW)
+    if isinstance(window, bool) or not isinstance(window, int) or window < 1:
+        raise ImproperlyConfigured("OPENEDX_SEARCH_REBUILD_WINDOW must be a positive integer")
+    return window
