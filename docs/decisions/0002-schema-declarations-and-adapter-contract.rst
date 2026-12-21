@@ -155,8 +155,10 @@ Each adapter implements ``openedx_search.adapters.Adapter``:
     commit_rebuild(target)                                 -> None
     abort_rebuild(target)                                  -> None
     upsert(documents, target=None)                         -> WriteReceipt
+    partial_update(documents)                              -> WriteReceipt
     delete(primary_keys=None, *, filter=None, target=None) -> WriteReceipt
     check_write(receipt)                                   -> WriteReceipt
+    check_writes(receipts)                                 -> tuple[WriteReceipt, ...]
     search(query)                                          -> SearchResult
     mint_credential(scope, expires_at)                     -> SearchCredential
 
@@ -271,6 +273,20 @@ neither may be empty, so a bare ``delete()`` cannot empty an index. Primary keys
 are checked against the same id rule before they reach the adapter. Both methods
 accept an optional ``target`` so the library can submit to a rebuild target.
 
+``partial_update`` sends ``id`` plus only the fields to replace. A top-level
+field replaces the stored field, and an object replaces the stored object
+rather than deep-merging it, so an object still has its required children.
+By default every document must already exist. ``require_existing=False`` lets
+an engine create a missing document from the partial fields and skips the
+Meilisearch check; only use it when every document is known to exist.
+Meilisearch's update endpoint would create a missing document, so by default
+its adapter checks the batch first and raises ``WriteFailed`` when an id is
+missing; the check is not atomic, so a document deleted between the check and
+the write can still be recreated. Typesense's
+``update`` action reports a missing document instead. A partial update is
+rejected while a rebuild is active, because the target may not contain the
+document yet, so it never dual-writes.
+
 ``check_write(receipt)`` performs one status check and returns an updated
 receipt, raising ``WriteFailed`` when the engine reports a failure. It never
 sleeps or retries; scheduling and backoff belong to the indexing worker, per
@@ -279,6 +295,13 @@ without a request. Typesense's import endpoint is synchronous, but it returns
 HTTP 200 even when a document is rejected. The adapter reads every result line
 and raises ``WriteFailed`` when any line reports ``"success": false``, so a 200
 alone never marks a batch complete.
+
+``check_writes(receipts)`` checks a batch of receipts and preserves their order
+and each receipt's ``unit``. The base implementation loops ``check_write``; an
+adapter whose engine has a batch task endpoint overrides it, as Meilisearch does
+with ``GET /tasks?uids=``. It is an adapter method used by the rebuild worker,
+not part of the consumer API. A failed or unknown task raises ``WriteFailed``
+with the receipt's unit.
 
 ``begin_rebuild(target)`` creates and configures the target from
 ``self.schema``; the library mints the ``RebuildTarget(index, version,
@@ -289,8 +312,12 @@ with the same index and version prefix, except ``target`` and the live index. On
 Typesense the live index is the collection the alias points at, and after a swap
 it carries the same prefix, so a plain prefix delete would remove it.
 ``commit_rebuild(target)`` waits for the target's writes, swaps it into place
-and deletes the old target. ``abort_rebuild(target)`` discards it and never
-touches the lease. The library orchestrates these primitives in section 4.
+and deletes the old target. Its waits and swap must finish within the rebuild
+lease TTL, because the library does not refresh the lease while it runs. A
+failure after the swap leaves the target live.
+``abort_rebuild(target)`` discards it and never touches the lease; it is a no-op
+when the target is already live, which can happen when a commit swapped it and
+then failed to delete the old index. The library orchestrates these primitives in section 4.
 
 ``search`` and ``mint_credential`` are the read-side adapter methods; section 4
 describes their consumer contract.
@@ -306,6 +333,7 @@ registration and backend and exposes these functions:
     search(use_case, query)                             -> SearchResult
     mint_credential(use_case, scope, expires_in)        -> SearchCredential
     upsert(use_case, documents)                         -> WriteReceipt
+    partial_update(use_case, documents)                 -> WriteReceipt
     delete(use_case, primary_keys=None, *, filter=None) -> WriteReceipt
     check_write(use_case, receipt)                      -> WriteReceipt
     rebuild(use_case, document_source)                  -> RebuildResult
@@ -332,6 +360,10 @@ that omits it still gets a short-lived key.
      - ``upsert``
      - one bounded batch (a sequence); validate every document; dual-write
        during rebuild
+   * - ``partial_update``
+     - ``partial_update``
+     - one bounded batch (a sequence); require ``id``; validate the fields
+       present; reject during rebuild; optional existence check
    * - ``delete``
      - ``delete``
      - normalize ``primary_keys``; exactly one form; validate filter fields;
@@ -342,6 +374,16 @@ that omits it still gets a short-lived key.
    * - ``rebuild``
      - ``begin_rebuild``, ``commit_rebuild`` / ``abort_rebuild``
      - stream source; dual-write; accepted race
+
+The operator API also exposes ``indexes()`` and ``reconcile(use_case)``. They
+are for maintenance and deployment, not the frontend query path. ``indexes()``
+returns one ``IndexStatus`` per registration with the logical index, schema
+version, backend and active rebuild target. An entry carries an ``error`` when
+its backend or lease cannot be read, and the listing still returns the other
+entries. ``reconcile(use_case)`` creates
+missing indexes, applies the declared settings and returns the adapter's
+``ReconcileResult``; its ``changed`` flag reports whether anything drifted. A
+consumer can wrap both in its own management command or task.
 
 ``search`` is for maintenance and conformance, not the frontend search path:
 the browser queries the engine directly with a scoped credential, per ADR 0001
@@ -366,11 +408,13 @@ declared and filterable, and ``id`` is always allowed. Values are strings,
 integers, floats, booleans or a timezone-aware ``datetime``. A datetime is
 rendered as POSIX seconds, the same type documents accept. ``None`` is not a
 value: documents carry no nulls, and "field is absent" is a separate operator
-with its own engine syntax. The model covers exact
-matches combined with AND and
-OR. Negation, ranges and field-to-field comparisons are out of scope until a
-consumer needs one; adding it extends ``FilterTerm`` rather than the expression
-shape.
+with its own engine syntax. ``FilterTerm`` carries a ``FilterOperator``:
+``IN`` (the default), an explicit equality (``=``), or an ordered comparison
+(``<=``, ``<``, ``>=``, ``>``) on one number or timezone-aware datetime, which
+ADR 0003's ``start_date`` cutoff needs. Adapters render each operator in their
+own syntax. Groups combine with AND and the terms inside a group with OR.
+Negation and field-to-field comparisons are out of scope until a consumer needs
+one; adding one extends ``FilterTerm`` rather than the expression shape.
 
 ``mint_credential`` takes a ``CredentialScope`` of tenant filters and an
 absolute ``expires_at`` as a timezone-aware ``datetime``, and returns a
@@ -407,35 +451,55 @@ backoff (section 3).
 
 ``rebuild`` resolves the registration, mints a ``RebuildTarget`` from the
 logical index, the schema version and a unique generation, and acquires the
-lease with one atomic ``cache.add`` before creating anything. A second rebuild
-fails with ``RebuildInProgress`` and touches no index. Only after the lease is
-held does the library call ``begin_rebuild(target)``, so the cleanup it performs
-cannot race another rebuild. The cache key is per use case and holds the
-``RebuildTarget``, whose generation is the lease owner. The lease TTL is five
+lease with one atomic ``cache.add`` before creating anything. The lease holds a
+pending marker for the target until ``begin_rebuild(target)`` returns. A second
+rebuild fails with ``RebuildInProgress`` and touches no index during that
+setup. Only after the lease is held does the library call
+``begin_rebuild(target)``, so the cleanup it performs cannot race another
+rebuild. Writers treat the pending marker as no active rebuild, so they write
+only to the live index while the target is being created; a write made before
+the source starts is read from the consumer's database. Once
+``begin_rebuild`` returns, the cache key holds the ``RebuildTarget``, whose
+generation is the lease owner, and writers dual-write. The lease TTL is five
 minutes and is refreshed with ``cache.touch`` between batches; when the key is
 gone the worker stops writing to the target, because a newer rebuild may have
 cleaned it up. Before ``commit_rebuild`` it reads the key and compares the stored
 generation with its own target; a missing or different generation means another
 rebuild took over, so it aborts instead of swapping a target that may have missed
-concurrent writes. The library releases the lease after ``commit_rebuild`` or
+concurrent writes. The library does not refresh the lease while
+``commit_rebuild`` runs, so that call is part of the adapter contract's
+lease-TTL bound. The library releases the lease after ``commit_rebuild`` or
 ``abort_rebuild``, and only when the stored value is still its own target;
 ``abort_rebuild`` discards the target and never touches the cache. A writer
 reads the key on every write; no key means no active rebuild. It dual-writes
 only when the target's version equals its registration's version; a mismatch
 raises ``SchemaVersionMismatch`` (see below). The cache is selected by
 ``OPENEDX_SEARCH_CACHE_ALIAS``, which defaults to ``default``, and must be shared
-across writer processes, so the process-local cache is not sufficient. Use a
-dedicated Redis cache for this alias: the platform default is memcached, and an
-eviction there aborts the rebuild instead of corrupting it. Redis persistence
+across writer processes, so a process-local cache such as Django's
+``LocMemCache`` is rejected. Use a dedicated Redis cache for this alias: the
+platform default is memcached, and an eviction there aborts the rebuild instead
+of corrupting it. Redis persistence
 keeps the lease across a cache restart, but it is not a checkpoint: a crashed
 rebuild is discarded and restarts from the beginning, and the lease TTL bounds
 how long it blocks the next rebuild.
 
-The source is a callable returning an iterator of batches, invoked in the rebuild
-worker, so a consumer can page through its database without materializing the
-corpus. Each batch goes to the target and is confirmed with ``check_write``
-before the next is requested. While a same-version target is recorded, ``upsert``
-and ``delete`` submit to both the live index and the target.
+The source is a callable returning an iterator of ``SourceBatch(unit,
+documents)`` values, invoked in the rebuild worker, so a consumer can page
+through its database without materializing the corpus. A single wait for
+pending writes is bounded at five minutes; exceeding it aborts the target and
+releases the lease. ``unit`` is the
+consumer's identifier for the batch, such as a course id. The library copies it
+onto each queued ``WriteReceipt`` and into a ``WriteFailed``, so a failure names
+the unit even when the window holds several. The unit is a label, not a
+checkpoint: a crashed rebuild is still discarded. The rebuild keeps up to
+``OPENEDX_SEARCH_REBUILD_WINDOW`` unconfirmed batches, defaulting to 20. When the
+window is full it checks all pending batches with ``check_writes`` and waits
+until at least one finishes, freeing a slot for the next batch, and it drains
+the window before the swap; the next batch does not wait for the previous one.
+This is the bounded window measured in
+`#16 <https://github.com/openedx/openedx-search/issues/16>`_. While a same-version
+target is recorded, ``upsert`` and ``delete`` submit to both the live index and
+the target.
 ``commit_rebuild`` swaps the target in and deletes the old target; any failure
 aborts it.
 
@@ -443,8 +507,16 @@ A reindex is not a consistent snapshot. The document source reads from the
 consumer's database while writes continue. If a write reaches the target before
 the source writes the same document from an older read, the source's version
 wins in the target. A delete followed by the source yielding the deleted
-document has the same effect. The window is bounded by the time between the
-source's read and its write to the target. This matches the current
+document has the same effect. A writer can also read the lease just before an
+abort or a commit and then attempt a target write after the target is deleted.
+The live write succeeds. On Typesense the target write raises. On Meilisearch a
+target upsert recreates the deleted target as an orphan index with default
+settings that holds the document until a later rebuild at the same version
+removes it, and a target delete fails asynchronously with ``index_not_found``;
+``api.delete`` returns the live receipt and does not observe the target receipt.
+The retry sees no lease and succeeds, so no data is lost. The window is
+bounded by the time between the source's read and its write to the target.
+This matches the current
 ``content/search`` rebuild and the dual-write recipe Typesense documents for
 zero-downtime reindexing. A migration has no such window because its writers are
 stopped.
